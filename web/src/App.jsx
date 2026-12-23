@@ -1,132 +1,156 @@
-import { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect } from "react";
 
-const WS_URL = import.meta.env.VITE_WS_URL || "ws://localhost:8000/ws/transcribe";
-const CHUNK_SECONDS = Number(import.meta.env.VITE_CHUNK_SECONDS || 1.5);
+const RAILWAY_URL =
+  import.meta.env.VITE_API_URL || "https://stt-project-production-3a32140c.up.railway.app";
+
+// Convert https:// to wss:// for WebSocket connection
+const WS_URL = RAILWAY_URL.replace(/^https?:\/\//, "wss://") + "/ws";
 
 export default function App() {
-  const [status, setStatus] = useState("Disconnected");
   const [isRecording, setIsRecording] = useState(false);
-  const [transcript, setTranscript] = useState([]);
+  const [transcript, setTranscript] = useState("");
+  const [status, setStatus] = useState("Idle");
 
-  const wsRef = useRef(null);
+  const socketRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
   const streamRef = useRef(null);
-  const recordIntervalRef = useRef(null);
-  const bottomRef = useRef(null);
+  const textareaRef = useRef(null);
 
-  // Naya text aane par automatically neeche scroll karega
+  // Auto-scroll textarea to bottom when new text arrives
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (textareaRef.current) {
+      textareaRef.current.scrollTop = textareaRef.current.scrollHeight;
+    }
   }, [transcript]);
 
-  // Har chunk ko complete standalone WebM file ki tarah bhejega (header drop nahi hoga)
-  const sendChunk = (stream, ws) => {
-    if (!stream || ws.readyState !== WebSocket.OPEN) return;
-
-    const recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
-    recorder.ondataavailable = (event) => {
-      if (event.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-        ws.send(event.data);
-      }
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      stopRecording();
     };
-    recorder.start();
+  }, []);
 
-    setTimeout(() => {
-      if (recorder.state !== "inactive") {
-        recorder.stop();
-      }
-    }, CHUNK_SECONDS * 1000);
-  };
-
-  const startCall = async () => {
+  const startRecording = async () => {
     try {
+      setStatus("Connecting...");
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
 
       const ws = new WebSocket(WS_URL);
-      wsRef.current = ws;
+      socketRef.current = ws;
 
       ws.onopen = () => {
-        setStatus("Live");
+        setStatus("Listening...");
         setIsRecording(true);
 
-        // Turant pehla chunk record karein
-        sendChunk(stream, ws);
+        const mediaRecorder = new MediaRecorder(stream, {
+          mimeType: "audio/webm",
+        });
+        mediaRecorderRef.current = mediaRecorder;
 
-        // Har CHUNK_SECONDS par naya valid WebM chunk bhejein
-        recordIntervalRef.current = setInterval(() => {
-          sendChunk(stream, ws);
-        }, CHUNK_SECONDS * 1000);
+        mediaRecorder.ondataavailable = (event) => {
+          if (event.data.size > 0 && ws.readyState === WebSocket.OPEN) {
+            ws.send(event.data);
+          }
+        };
+
+        // Send audio chunks every 500ms
+        mediaRecorder.start(500);
       };
 
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          if (data.text && data.text.trim()) {
-            setTranscript((prev) => [...prev, data.text.trim()]);
+          const text = data.text || data.transcript || "";
+          if (text) {
+            setTranscript((prev) => (prev ? prev + " " + text : text));
           }
         } catch {
-          if (event.data.trim()) {
-            setTranscript((prev) => [...prev, event.data.trim()]);
+          // If backend sends plain text instead of JSON
+          if (event.data) {
+            setTranscript((prev) => (prev ? prev + " " + event.data : event.data));
           }
         }
       };
 
-      ws.onclose = () => {
-        clearInterval(recordIntervalRef.current);
-        setStatus("Disconnected");
-        setIsRecording(false);
+      ws.onerror = (err) => {
+        console.error("WebSocket Error:", err);
+        setStatus("Connection Error");
+        stopRecording();
       };
 
-      ws.onerror = () => {
-        clearInterval(recordIntervalRef.current);
-        setStatus("Error");
-        setIsRecording(false);
+      ws.onclose = () => {
+        if (isRecording) {
+          setStatus("Disconnected");
+          setIsRecording(false);
+        }
       };
     } catch (err) {
-      console.error("Mic/WS error:", err);
-      setStatus("Mic Error");
+      console.error("Microphone Error:", err);
+      setStatus("Microphone access denied");
     }
   };
 
-  const stopCall = () => {
-    clearInterval(recordIntervalRef.current);
+  const stopRecording = () => {
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== "inactive"
+    ) {
+      mediaRecorderRef.current.stop();
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
-    if (wsRef.current) {
-      wsRef.current.close();
+    if (socketRef.current) {
+      socketRef.current.close();
+      socketRef.current = null;
     }
     setIsRecording(false);
-    setStatus("Disconnected");
+    setStatus("Stopped");
   };
 
-  const clearText = () => setTranscript([]);
+  const clearTranscript = () => {
+    setTranscript("");
+    setStatus(isRecording ? "Listening..." : "Cleared");
+  };
 
   return (
     <div style={styles.page}>
-      <div style={styles.controls}>
-        <span style={styles.status}>{status}</span>
-        {!isRecording ? (
-          <button onClick={startCall} style={styles.startBtn}>
-            Start
-          </button>
-        ) : (
-          <button onClick={stopCall} style={styles.stopBtn}>
-            Stop
-          </button>
-        )}
-        <button onClick={clearText} style={styles.clearBtn}>
-          Clear
-        </button>
-      </div>
+      <div style={styles.container}>
+        <div style={styles.header}>
+          <span
+            style={{
+              ...styles.dot,
+              backgroundColor: isRecording ? "#ef4444" : "#52525b",
+              boxShadow: isRecording ? "0 0 10px #ef4444" : "none",
+            }}
+          />
+          <span style={styles.statusText}>{status}</span>
+        </div>
 
-      <div style={styles.transcriptBox}>
-        {transcript.length === 0 ? (
-          <p style={styles.placeholder}>Listening text will appear here...</p>
-        ) : (
-          <p style={styles.line}>{transcript.join(" ")}</p>
-        )}
-        <div ref={bottomRef} />
+        <textarea
+          ref={textareaRef}
+          value={transcript}
+          onChange={(e) => setTranscript(e.target.value)}
+          placeholder="Transcript will appear here..."
+          style={styles.textarea}
+        />
+
+        <div style={styles.controls}>
+          {!isRecording ? (
+            <button onClick={startRecording} style={{ ...styles.btn, ...styles.startBtn }}>
+              Start
+            </button>
+          ) : (
+            <button onClick={stopRecording} style={{ ...styles.btn, ...styles.stopBtn }}>
+              Stop
+            </button>
+          )}
+          <button onClick={clearTranscript} style={{ ...styles.btn, ...styles.clearBtn }}>
+            Clear
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -134,66 +158,78 @@ export default function App() {
 
 const styles = {
   page: {
-    maxWidth: "720px",
-    margin: "40px auto",
+    minHeight: "100vh",
+    width: "100%",
+    backgroundColor: "#000000",
+    color: "#ffffff",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
     padding: "20px",
+    boxSizing: "border-box",
     fontFamily: "system-ui, -apple-system, sans-serif",
+  },
+  container: {
+    width: "100%",
+    maxWidth: "780px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "16px",
+  },
+  header: {
+    display: "flex",
+    alignItems: "center",
+    gap: "10px",
+  },
+  dot: {
+    width: "10px",
+    height: "10px",
+    borderRadius: "50%",
+    transition: "all 0.2s ease",
+  },
+  statusText: {
+    fontSize: "14px",
+    color: "#a1a1aa",
+    letterSpacing: "0.3px",
+  },
+  textarea: {
+    width: "100%",
+    height: "360px",
+    backgroundColor: "#09090b",
+    color: "#f4f4f5",
+    border: "1px solid #27272a",
+    borderRadius: "12px",
+    padding: "18px",
+    fontSize: "16px",
+    lineHeight: "1.6",
+    resize: "vertical",
+    outline: "none",
+    boxSizing: "border-box",
   },
   controls: {
     display: "flex",
-    alignItems: "center",
     gap: "12px",
-    marginBottom: "20px",
   },
-  status: {
-    fontSize: "14px",
-    color: "#555",
-    marginRight: "auto",
+  btn: {
+    padding: "12px 28px",
+    borderRadius: "10px",
+    fontSize: "15px",
+    fontWeight: "600",
+    cursor: "pointer",
+    border: "1px solid transparent",
+    transition: "opacity 0.2s ease",
   },
   startBtn: {
-    padding: "8px 18px",
-    backgroundColor: "#16a34a",
-    color: "#fff",
-    border: "none",
-    borderRadius: "6px",
-    cursor: "pointer",
-    fontSize: "14px",
+    backgroundColor: "#ffffff",
+    color: "#000000",
   },
   stopBtn: {
-    padding: "8px 18px",
     backgroundColor: "#dc2626",
-    color: "#fff",
-    border: "none",
-    borderRadius: "6px",
-    cursor: "pointer",
-    fontSize: "14px",
+    color: "#ffffff",
   },
   clearBtn: {
-    padding: "8px 16px",
-    backgroundColor: "#f3f4f6",
-    color: "#111",
-    border: "1px solid #d1d5db",
-    borderRadius: "6px",
-    cursor: "pointer",
-    fontSize: "14px",
-  },
-  transcriptBox: {
-    minHeight: "300px",
-    maxHeight: "65vh",
-    overflowY: "auto",
-    padding: "20px",
-    backgroundColor: "#ffffff",
-    border: "1px solid #e5e7eb",
-    borderRadius: "10px",
-    lineHeight: "1.6",
-    fontSize: "16px",
-    color: "#1f2937",
-  },
-  line: {
-    margin: 0,
-  },
-  placeholder: {
-    color: "#9ca3af",
-    margin: 0,
+    backgroundColor: "#18181b",
+    color: "#e4e4e7",
+    borderColor: "#27272a",
   },
 };
