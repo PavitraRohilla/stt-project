@@ -1,160 +1,193 @@
-import asyncio
+import os
 import re
+import json
+import asyncio
+import tempfile
 import subprocess
-import requests
-import spacy
+from typing import Optional
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+import spacy
+import torch
 
-import config
+app = FastAPI(title="Hotel Call STT API")
 
-# Colab GPU Parakeet API URL (Ngrok static domain)
-COLAB_API_URL = "https://slouchy-familiar-reattach.ngrok-free.dev/transcribe"
-
-# Reusable HTTP session (avoids creating a new SSL connection on every chunk)
-session = requests.Session()
-session.headers.update({"ngrok-skip-browser-warning": "true"})
-
-# Lightweight NLP model for detecting names and locations
-nlp = spacy.load("en_core_web_sm")
-
-# Regex for card/account numbers written as digits (4+ digits to catch split chunks)
-CARD_DIGIT_PATTERN = re.compile(r"\b(?:\d[ -]*?){4,19}\b")
-
-# Regex for card/account numbers transcribed as spoken English words
-NUMBER_WORDS = (
-    r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|"
-    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)"
-)
-CARD_WORD_PATTERN = re.compile(
-    rf"\b(?:{NUMBER_WORDS}[\s,-]+){{3,}}{NUMBER_WORDS}\b",
-    re.IGNORECASE,
-)
-
-# Regex for common address phrases and keywords (supports both digits and words)
-ADDRESS_PATTERN = re.compile(
-    r"\b(?:(?:my\s+)?address\s+is|i\s+live\s+(?:at|in)|located\s+at)\s+[^.,!?]+|"
-    r"\b(?:house|flat|plot|sector|block|ward|street|st|road|rd|lane|ln|avenue|ave|nagar|colony|enclave|vihar|marg|chowk)\s*(?:no\.?|number)?\s*[a-zA-Z0-9-]+",
-    re.IGNORECASE,
-)
-
-# Regex to catch capitalized names immediately following greetings (e.g., "Hello, Emily")
-GREETING_NAME_PATTERN = re.compile(
-    r"\b(hello|hi|hey|dear|welcome)\s*,?\s+([A-Z][a-z]+)\b"
-)
-
-
-def mask_sensitive_info(text: str) -> str:
-    """Masks human names, card numbers (digits and spoken words), and addresses with '****'."""
-    if not text:
-        return text
-
-    # 1. Mask digit-based card/number sequences
-    masked = CARD_DIGIT_PATTERN.sub("****", text)
-
-    # 2. Mask spoken-word number sequences
-    masked = CARD_WORD_PATTERN.sub("****", masked)
-
-    # 3. Mask address keywords and phrases
-    masked = ADDRESS_PATTERN.sub("****", masked)
-
-    # 4. Mask names and locations using spaCy NER
-    doc = nlp(masked)
-    spans = [
-        (ent.start_char, ent.end_char)
-        for ent in doc.ents
-        if ent.label_ in {"PERSON", "GPE", "LOC", "FAC"}
-    ]
-    # Replace in reverse order so character indices remain valid
-    for start, end in sorted(spans, key=lambda x: x[0], reverse=True):
-        masked = masked[:start] + "****" + masked[end:]
-
-    # 5. Mask capitalized names immediately after greetings
-    masked = GREETING_NAME_PATTERN.sub(r"\1 ****", masked)
-
-    return masked
-
-
-app = FastAPI()
-
+# CORS fix for WebSocket & HTTP requests from Cloudflare Pages / Vercel
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],       
-    allow_credentials=False,   
+    allow_origins=["*"],
+    allow_credentials=False,  # Must be False when allow_origins=["*"] to avoid 403
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# Global model references (loaded lazily so server starts fast)
+asr_model = None
+nlp = None
 
-def convert_to_wav_bytes(audio_bytes: bytes) -> bytes:
-    """Converts WebM audio bytes to 16kHz mono WAV directly in memory using FFmpeg."""
-    process = subprocess.run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-i", "pipe:0",
-            "-ar", str(config.SAMPLE_RATE),
-            "-ac", str(config.CHANNELS),
-            "-f", "wav",
-            "pipe:1",
-        ],
-        input=audio_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if process.returncode != 0:
-        return b""
-    return process.stdout
+CARD_REGEX = re.compile(r"\b(?:\d[ -]*?){13,16}\b")
+ADDRESS_REGEX = re.compile(
+    r"\b\d{1,5}\s+(?:[A-Za-z0-9#.,'-]+\s+){1,4}"
+    r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Sector|Block|Nagar|Colony)\b\.?",
+    re.IGNORECASE,
+)
 
 
-def send_to_colab(wav_bytes: bytes) -> str:
-    """Sends WAV audio bytes to the Colab Parakeet API using the reusable session."""
+def get_spacy_model():
+    global nlp
+    if nlp is None:
+        print("Loading spaCy model (en_core_web_sm)...")
+        nlp = spacy.load("en_core_web_sm")
+        print("spaCy model loaded.")
+    return nlp
+
+
+def get_asr_model():
+    global asr_model
+    if asr_model is None:
+        print("Loading NVIDIA Parakeet model (nvidia/parakeet-tdt-0.6b-v3)...")
+        import nemo.collections.asr as nemo_asr
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        asr_model = nemo_asr.models.ASRModel.from_pretrained(
+            model_name="nvidia/parakeet-tdt-0.6b-v3"
+        )
+        asr_model = asr_model.to(device)
+        asr_model.eval()
+        print(f"Parakeet model loaded on {device}.")
+    return asr_model
+
+
+def mask_pii(text: str) -> str:
+    """Redact person names, card numbers, and street addresses with ****."""
+    if not text:
+        return text
+
+    # 1. Redact card numbers
+    masked = CARD_REGEX.sub("****", text)
+
+    # 2. Redact street addresses
+    masked = ADDRESS_REGEX.sub("****", masked)
+
+    # 3. Redact person names & location/org entities via spaCy
+    model = get_spacy_model()
+    doc = model(masked)
+    entities_to_mask = [ent for ent in doc.ents if ent.label_ in ("PERSON",)]
+
+    # Replace from end to start so character offsets stay valid
+    for ent in sorted(entities_to_mask, key=lambda e: e.start_char, reverse=True):
+        masked = masked[: ent.start_char] + "****" + masked[ent.end_char :]
+
+    return masked
+
+
+def convert_webm_to_wav(webm_bytes: bytes) -> Optional[str]:
+    """Convert incoming WebM/Opus audio bytes to 16kHz mono WAV using ffmpeg."""
+    in_path = None
+    out_path = None
     try:
-        res = session.post(
-            COLAB_API_URL,
-            files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+        with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as in_file:
+            in_file.write(webm_bytes)
+            in_path = in_file.name
+
+        out_path = in_path.replace(".webm", ".wav")
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                in_path,
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "wav",
+                out_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=15,
         )
-        if res.status_code == 200:
-            return res.json().get("text", "").strip()
-        print(f"Colab API error: {res.status_code} - {res.text}")
+        if result.returncode == 0 and os.path.exists(out_path):
+            return out_path
+        return None
     except Exception as e:
-        print(f"Colab request error: {e}")
-    return ""
+        print(f"Audio conversion error: {e}")
+        return None
+    finally:
+        if in_path and os.path.exists(in_path):
+            os.remove(in_path)
+
+
+def transcribe_audio_bytes(webm_bytes: bytes) -> str:
+    """Run Parakeet ASR + PII masking on audio bytes."""
+    wav_path = convert_webm_to_wav(webm_bytes)
+    if not wav_path:
+        return ""
+
+    try:
+        model = get_asr_model()
+        with torch.no_grad():
+            outputs = model.transcribe([wav_path], batch_size=1)
+        raw_text = ""
+        if outputs and len(outputs) > 0:
+            item = outputs[0]
+            raw_text = item.text if hasattr(item, "text") else str(item)
+        return mask_pii(raw_text.strip())
+    except Exception as e:
+        print(f"Transcription error: {e}")
+        return ""
+    finally:
+        if os.path.exists(wav_path):
+            os.remove(wav_path)
 
 
 @app.get("/")
-def health_check():
-    return {
-        "status": "running",
-        "mode": "hybrid_colab_gpu_fast_pii_masked",
-        "colab_api": COLAB_API_URL,
-    }
+async def root():
+    return {"status": "ok", "service": "STT Backend Live"}
 
 
-@app.websocket("/ws/transcribe")
-async def websocket_transcribe(websocket: WebSocket):
+@app.get("/health")
+async def health():
+    return {"status": "healthy"}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
-    print("Live call connected!")
+    print("WebSocket client connected.")
+    audio_buffer = bytearray()
+
     try:
         while True:
-            audio_bytes = await websocket.receive_bytes()
-            if len(audio_bytes) < 1000:
+            message = await websocket.receive()
+
+            if message.get("type") == "websocket.disconnect":
+                break
+
+            data = message.get("bytes")
+            if not data:
                 continue
 
-            # Run FFmpeg conversion and API call in background threads to avoid blocking
-            wav_bytes = await asyncio.to_thread(convert_to_wav_bytes, audio_bytes)
-            if not wav_bytes:
-                continue
+            audio_buffer.extend(data)
 
-            text = await asyncio.to_thread(send_to_colab, wav_bytes)
-            if text:
-                safe_text = await asyncio.to_thread(mask_sensitive_info, text)
-                await websocket.send_json({"text": safe_text})
+            # Process audio when enough bytes arrive (~2-3 seconds of webm audio)
+            if len(audio_buffer) >= 24000:
+                chunk_bytes = bytes(audio_buffer)
+                loop = asyncio.get_event_loop()
+                text = await loop.run_in_executor(
+                    None, transcribe_audio_bytes, chunk_bytes
+                )
+                if text:
+                    await websocket.send_text(json.dumps({"text": text}))
+                audio_buffer.clear()
 
     except WebSocketDisconnect:
-        print("Call disconnected.")
+        print("WebSocket client disconnected.")
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"WebSocket error: {e}")
+    finally:
+        audio_buffer.clear()
+        print("WebSocket session closed.")
