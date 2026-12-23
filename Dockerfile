@@ -10,8 +10,11 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# CPU-only PyTorch (image size chhota aur fast build rakhne ke liye)
-RUN pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+# pip upgrade karein taaki metadata error na aaye
+RUN pip install --upgrade pip
+
+# CPU-only PyTorch (--extra-index-url se baaki dependencies PyPI se milengi)
+RUN pip install --no-cache-dir torch torchaudio --extra-index-url https://download.pytorch.org/whl/cpu
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
