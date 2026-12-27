@@ -15,6 +15,7 @@ export default function App() {
   const mediaRecorderRef = useRef(null);
   const streamRef = useRef(null);
   const textareaRef = useRef(null);
+  const isRecordingRef = useRef(false);
 
   // Auto-scroll textarea to bottom when new text arrives
   useEffect(() => {
@@ -42,6 +43,7 @@ export default function App() {
       ws.onopen = () => {
         setStatus("Listening...");
         setIsRecording(true);
+        isRecordingRef.current = true;
 
         const mediaRecorder = new MediaRecorder(stream, {
           mimeType: "audio/webm",
@@ -61,14 +63,15 @@ export default function App() {
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
+          if (data.type === "ping") return;
           const text = data.text || data.transcript || "";
           if (text) {
-            setTranscript((prev) => (prev ? prev + " " + text : text));
+            // Replace mode: zero repetition, auto-corrects earlier words
+            setTranscript(text);
           }
         } catch {
-          // If backend sends plain text instead of JSON
           if (event.data) {
-            setTranscript((prev) => (prev ? prev + " " + event.data : event.data));
+            setTranscript(event.data);
           }
         }
       };
@@ -80,9 +83,10 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (isRecording) {
+        if (isRecordingRef.current) {
           setStatus("Disconnected");
           setIsRecording(false);
+          isRecordingRef.current = false;
         }
       };
     } catch (err) {
@@ -92,6 +96,7 @@ export default function App() {
   };
 
   const stopRecording = () => {
+    isRecordingRef.current = false;
     if (
       mediaRecorderRef.current &&
       mediaRecorderRef.current.state !== "inactive"

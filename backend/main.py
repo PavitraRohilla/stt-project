@@ -220,6 +220,7 @@ async def websocket_endpoint(websocket: WebSocket):
             message = await websocket.receive()
 
             if message.get("type") == "websocket.disconnect":
+                print(f"[WS] Client initiated disconnect: {message}", flush=True)
                 break
 
             data = message.get("bytes")
@@ -240,20 +241,16 @@ async def websocket_endpoint(websocket: WebSocket):
                     None, transcribe_audio_bytes, chunk_bytes
                 )
                 if full_text and full_text != last_sent_text:
-                    # Sirf naya part send karein taaki repetition na ho
-                    if full_text.startswith(last_sent_text):
-                        new_part = full_text[len(last_sent_text) :].strip()
-                    else:
-                        new_part = full_text
                     last_sent_text = full_text
-
-                    if new_part:
-                        if websocket.client_state == WebSocketState.CONNECTED:
-                            await websocket.send_text(json.dumps({"text": new_part}))
-                            print(f"[WS] Sent NEW text: {repr(new_part)}", flush=True)
-                        else:
-                            print("[WS] Client already disconnected before send.", flush=True)
-                            break
+                    if websocket.client_state == WebSocketState.CONNECTED:
+                        # Send FULL latest text so frontend replaces cleanly (zero repetition)
+                        await websocket.send_text(
+                            json.dumps({"type": "transcript", "text": full_text})
+                        )
+                        print(f"[WS] Sent FULL text ({len(full_text)} chars)", flush=True)
+                    else:
+                        print("[WS] Client already disconnected before send.", flush=True)
+                        break
 
     except WebSocketDisconnect:
         print("WebSocket client disconnected.", flush=True)
