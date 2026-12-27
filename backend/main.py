@@ -157,6 +157,16 @@ def transcribe_audio_bytes(webm_bytes: bytes) -> str:
             os.remove(wav_path)
 
 
+async def keep_alive(websocket: WebSocket):
+    """Send a silent ping every 10s so Railway proxy doesn't drop the connection."""
+    try:
+        while True:
+            await asyncio.sleep(10)
+            await websocket.send_text(json.dumps({"type": "ping"}))
+    except Exception:
+        pass
+
+
 @app.get("/")
 async def root():
     return {"status": "ok", "service": "STT Backend Live"}
@@ -171,6 +181,8 @@ async def health():
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     print("WebSocket client connected.", flush=True)
+
+    ping_task = asyncio.create_task(keep_alive(websocket))
 
     audio_buffer = bytearray()
     last_processed_len = 0
@@ -218,5 +230,6 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         print(f"[WS ERROR] {e}", flush=True)
     finally:
+        ping_task.cancel()
         audio_buffer.clear()
         print("WebSocket session closed.", flush=True)
