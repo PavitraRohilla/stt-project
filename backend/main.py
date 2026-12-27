@@ -67,7 +67,6 @@ def get_asr_model():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Preload both models ONCE when the server starts
     print("Preloading models at startup...", flush=True)
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, get_spacy_model)
@@ -78,11 +77,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Hotel Call STT API", lifespan=lifespan)
 
-# CORS fix for WebSocket & HTTP requests from Cloudflare Pages / Vercel / Android
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=False,  # Must be False when allow_origins=["*"] to avoid 403
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -93,26 +91,23 @@ def mask_pii(text: str) -> str:
     if not text:
         return text
 
-    # 1. Redact card numbers
     masked = CARD_REGEX.sub("****", text)
-
-    # 2. Redact street addresses
     masked = ADDRESS_REGEX.sub("****", masked)
 
-    # 3. Redact person names via spaCy
     model = get_spacy_model()
     doc = model(masked)
     entities_to_mask = [ent for ent in doc.ents if ent.label_ in ("PERSON",)]
 
-    # Replace from end to start so character offsets stay valid
     for ent in sorted(entities_to_mask, key=lambda e: e.start_char, reverse=True):
         masked = masked[: ent.start_char] + "****" + masked[ent.end_char :]
 
     return masked
 
 
-def convert_webm_to_wav(webm_bytes: bytes) -> Optional[str]:
-    """Convert incoming WebM/Opus audio bytes to 16kHz mono WAV using ffmpeg."""
+def convert_webm_to_wav(webm_bytes: bytes, max_seconds: Optional[float] = None) -> Optional[str]:
+    """Convert incoming WebM/Opus bytes to 16kHz mono WAV.
+    If max_seconds is given, decode from the END (sliding window) using -sseof.
+    """
     in_path = None
     out_path = None
     try:
@@ -121,23 +116,16 @@ def convert_webm_to_wav(webm_bytes: bytes) -> Optional[str]:
             in_path = in_file.name
 
         out_path = in_path.replace(".webm", ".wav")
+        cmd = ["ffmpeg", "-y"]
+        if max_seconds:
+            cmd += ["-sseof", f"-{max_seconds}"]
+        cmd += ["-i", in_path, "-ac", "1", "-ar", "16000", "-f", "wav", out_path]
+
         result = subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                in_path,
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-f",
-                "wav",
-                out_path,
-            ],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            timeout=15,
+            timeout=20,
         )
         if result.returncode == 0 and os.path.exists(out_path):
             return out_path
@@ -152,17 +140,14 @@ def convert_webm_to_wav(webm_bytes: bytes) -> Optional[str]:
             os.remove(in_path)
 
 
-def transcribe_audio_bytes(webm_bytes: bytes) -> str:
-    """Run Parakeet ASR + PII masking on audio bytes."""
-    print(f"[STT] Converting {len(webm_bytes)} bytes to WAV...", flush=True)
-    wav_path = convert_webm_to_wav(webm_bytes)
+def transcribe_window(webm_bytes: bytes, window_sec: float = 8.0) -> str:
+    """Transcribe only the latest window_sec of audio for speed + accuracy."""
+    wav_path = convert_webm_to_wav(webm_bytes, max_seconds=window_sec)
     if not wav_path:
-        print("[STT] Conversion failed, returning empty text.", flush=True)
         return ""
 
     try:
         model = get_asr_model()
-        print("[STT] Starting Parakeet inference...", flush=True)
         with torch.no_grad():
             outputs = model.transcribe([wav_path], batch_size=1)
         raw_text = ""
@@ -170,16 +155,40 @@ def transcribe_audio_bytes(webm_bytes: bytes) -> str:
             item = outputs[0]
             raw_text = item.text if hasattr(item, "text") else str(item)
         raw_text = raw_text.strip()
-        print(f"[STT] Raw text: {repr(raw_text)}", flush=True)
-        masked_text = mask_pii(raw_text)
-        print(f"[STT] Masked text: {repr(masked_text)}", flush=True)
-        return masked_text
+        print(f"[STT] Window raw: {repr(raw_text)}", flush=True)
+        return mask_pii(raw_text)
     except Exception as e:
         print(f"[STT ERROR] {e}", flush=True)
         return ""
     finally:
         if os.path.exists(wav_path):
             os.remove(wav_path)
+
+
+def merge_transcript(finalized: str, new_chunk: str) -> str:
+    """Merge a new sliding-window transcript onto finalized text without repeating overlapping words."""
+    if not new_chunk:
+        return finalized
+    if not finalized:
+        return new_chunk
+
+    fin_words = finalized.split()
+    new_words = new_chunk.split()
+
+    def norm(w: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", w.lower())
+
+    # Check the longest suffix of finalized that matches a prefix of new_chunk
+    max_overlap = min(len(fin_words), len(new_words), 20)
+    best_overlap = 0
+    for k in range(max_overlap, 0, -1):
+        if all(norm(fin_words[-k + i]) == norm(new_words[i]) for i in range(k)):
+            best_overlap = k
+            break
+
+    if best_overlap > 0:
+        return " ".join(fin_words + new_words[best_overlap:])
+    return finalized + " " + new_chunk
 
 
 async def keep_alive(websocket: WebSocket):
@@ -212,8 +221,9 @@ async def websocket_endpoint(websocket: WebSocket):
 
     audio_buffer = bytearray()
     last_processed_len = 0
-    last_sent_text = ""
-    MIN_NEW_BYTES = 24000  # ~2-3 seconds of new WebM/Opus audio
+    finalized_text = ""
+    # ~4 seconds of new audio triggers a window pass; window looks back 8s for overlap & full context
+    MIN_NEW_BYTES = 32000
 
     try:
         while True:
@@ -228,29 +238,26 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             audio_buffer.extend(data)
-            print(
-                f"[WS] Received {len(data)} bytes (total={len(audio_buffer)})",
-                flush=True,
-            )
 
             if len(audio_buffer) - last_processed_len >= MIN_NEW_BYTES:
                 chunk_bytes = bytes(audio_buffer)
                 last_processed_len = len(audio_buffer)
                 loop = asyncio.get_running_loop()
-                full_text = await loop.run_in_executor(
-                    None, transcribe_audio_bytes, chunk_bytes
+                window_text = await loop.run_in_executor(
+                    None, transcribe_window, chunk_bytes, 8.0
                 )
-                if full_text and full_text != last_sent_text:
-                    last_sent_text = full_text
-                    if websocket.client_state == WebSocketState.CONNECTED:
-                        # Send FULL latest text so frontend replaces cleanly (zero repetition)
-                        await websocket.send_text(
-                            json.dumps({"type": "transcript", "text": full_text})
-                        )
-                        print(f"[WS] Sent FULL text ({len(full_text)} chars)", flush=True)
-                    else:
-                        print("[WS] Client already disconnected before send.", flush=True)
-                        break
+                if window_text:
+                    merged = merge_transcript(finalized_text, window_text)
+                    if merged != finalized_text:
+                        finalized_text = merged
+                        if websocket.client_state == WebSocketState.CONNECTED:
+                            await websocket.send_text(
+                                json.dumps({"type": "transcript", "text": finalized_text})
+                            )
+                            print(f"[WS] Sent merged ({len(finalized_text)} chars)", flush=True)
+                        else:
+                            print("[WS] Client disconnected before send.", flush=True)
+                            break
 
     except WebSocketDisconnect:
         print("WebSocket client disconnected.", flush=True)
