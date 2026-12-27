@@ -4,7 +4,9 @@ import json
 import asyncio
 import warnings
 import tempfile
+import threading
 import subprocess
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -16,20 +18,11 @@ import torch
 # Hide harmless PyTorch CPU pin_memory warning
 warnings.filterwarnings("ignore", message=".*pin_memory.*")
 
-app = FastAPI(title="Hotel Call STT API")
-
-# CORS fix for WebSocket & HTTP requests from Cloudflare Pages / Vercel / Android
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,  # Must be False when allow_origins=["*"] to avoid 403
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Global model references (loaded lazily so server starts fast)
+# Global model references + thread locks (guaranteed single load)
 asr_model = None
 nlp = None
+asr_lock = threading.Lock()
+nlp_lock = threading.Lock()
 
 CARD_REGEX = re.compile(r"\b(?:\d[ -]*?){13,16}\b")
 ADDRESS_REGEX = re.compile(
@@ -42,26 +35,57 @@ ADDRESS_REGEX = re.compile(
 def get_spacy_model():
     global nlp
     if nlp is None:
-        print("Loading spaCy model (en_core_web_sm)...", flush=True)
-        nlp = spacy.load("en_core_web_sm")
-        print("spaCy model loaded.", flush=True)
+        with nlp_lock:
+            if nlp is None:
+                print("Loading spaCy model (en_core_web_sm)...", flush=True)
+                nlp = spacy.load("en_core_web_sm")
+                print("spaCy model loaded.", flush=True)
     return nlp
 
 
 def get_asr_model():
     global asr_model
     if asr_model is None:
-        print("Loading NVIDIA Parakeet model (nvidia/parakeet-tdt-0.6b-v3)...", flush=True)
-        import nemo.collections.asr as nemo_asr
+        with asr_lock:
+            if asr_model is None:
+                print(
+                    "Loading NVIDIA Parakeet model (nvidia/parakeet-tdt-0.6b-v3)...",
+                    flush=True,
+                )
+                import nemo.collections.asr as nemo_asr
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        asr_model = nemo_asr.models.ASRModel.from_pretrained(
-            model_name="nvidia/parakeet-tdt-0.6b-v3"
-        )
-        asr_model = asr_model.to(device)
-        asr_model.eval()
-        print(f"Parakeet model loaded on {device}.", flush=True)
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                model = nemo_asr.models.ASRModel.from_pretrained(
+                    model_name="nvidia/parakeet-tdt-0.6b-v3"
+                )
+                model = model.to(device)
+                model.eval()
+                asr_model = model
+                print(f"Parakeet model loaded on {device}.", flush=True)
     return asr_model
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Preload both models ONCE when the server starts
+    print("Preloading models at startup...", flush=True)
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, get_spacy_model)
+    await loop.run_in_executor(None, get_asr_model)
+    print("All models ready in memory!", flush=True)
+    yield
+
+
+app = FastAPI(title="Hotel Call STT API", lifespan=lifespan)
+
+# CORS fix for WebSocket & HTTP requests from Cloudflare Pages / Vercel / Android
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,  # Must be False when allow_origins=["*"] to avoid 403
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def mask_pii(text: str) -> str:
