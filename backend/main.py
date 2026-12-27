@@ -2,6 +2,7 @@ import os
 import re
 import json
 import asyncio
+import warnings
 import tempfile
 import subprocess
 from typing import Optional
@@ -11,9 +12,12 @@ from fastapi.middleware.cors import CORSMiddleware
 import spacy
 import torch
 
+# Hide harmless PyTorch CPU pin_memory warning
+warnings.filterwarnings("ignore", message=".*pin_memory.*")
+
 app = FastAPI(title="Hotel Call STT API")
 
-# CORS fix for WebSocket & HTTP requests from Cloudflare Pages / Vercel
+# CORS fix for WebSocket & HTTP requests from Cloudflare Pages / Vercel / Android
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -37,16 +41,16 @@ ADDRESS_REGEX = re.compile(
 def get_spacy_model():
     global nlp
     if nlp is None:
-        print("Loading spaCy model (en_core_web_sm)...")
+        print("Loading spaCy model (en_core_web_sm)...", flush=True)
         nlp = spacy.load("en_core_web_sm")
-        print("spaCy model loaded.")
+        print("spaCy model loaded.", flush=True)
     return nlp
 
 
 def get_asr_model():
     global asr_model
     if asr_model is None:
-        print("Loading NVIDIA Parakeet model (nvidia/parakeet-tdt-0.6b-v3)...")
+        print("Loading NVIDIA Parakeet model (nvidia/parakeet-tdt-0.6b-v3)...", flush=True)
         import nemo.collections.asr as nemo_asr
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -55,7 +59,7 @@ def get_asr_model():
         )
         asr_model = asr_model.to(device)
         asr_model.eval()
-        print(f"Parakeet model loaded on {device}.")
+        print(f"Parakeet model loaded on {device}.", flush=True)
     return asr_model
 
 
@@ -70,7 +74,7 @@ def mask_pii(text: str) -> str:
     # 2. Redact street addresses
     masked = ADDRESS_REGEX.sub("****", masked)
 
-    # 3. Redact person names & location/org entities via spaCy
+    # 3. Redact person names via spaCy
     model = get_spacy_model()
     doc = model(masked)
     entities_to_mask = [ent for ent in doc.ents if ent.label_ in ("PERSON",)]
@@ -107,14 +111,16 @@ def convert_webm_to_wav(webm_bytes: bytes) -> Optional[str]:
                 out_path,
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=15,
         )
         if result.returncode == 0 and os.path.exists(out_path):
             return out_path
+        err_msg = result.stderr.decode("utf-8", errors="ignore").strip()
+        print(f"[FFMPEG ERROR] returncode={result.returncode}: {err_msg[-300:]}", flush=True)
         return None
     except Exception as e:
-        print(f"Audio conversion error: {e}")
+        print(f"[FFMPEG EXCEPTION] {e}", flush=True)
         return None
     finally:
         if in_path and os.path.exists(in_path):
@@ -123,21 +129,28 @@ def convert_webm_to_wav(webm_bytes: bytes) -> Optional[str]:
 
 def transcribe_audio_bytes(webm_bytes: bytes) -> str:
     """Run Parakeet ASR + PII masking on audio bytes."""
+    print(f"[STT] Converting {len(webm_bytes)} bytes to WAV...", flush=True)
     wav_path = convert_webm_to_wav(webm_bytes)
     if not wav_path:
+        print("[STT] Conversion failed, returning empty text.", flush=True)
         return ""
 
     try:
         model = get_asr_model()
+        print("[STT] Starting Parakeet inference...", flush=True)
         with torch.no_grad():
             outputs = model.transcribe([wav_path], batch_size=1)
         raw_text = ""
         if outputs and len(outputs) > 0:
             item = outputs[0]
             raw_text = item.text if hasattr(item, "text") else str(item)
-        return mask_pii(raw_text.strip())
+        raw_text = raw_text.strip()
+        print(f"[STT] Raw text: {repr(raw_text)}", flush=True)
+        masked_text = mask_pii(raw_text)
+        print(f"[STT] Masked text: {repr(masked_text)}", flush=True)
+        return masked_text
     except Exception as e:
-        print(f"Transcription error: {e}")
+        print(f"[STT ERROR] {e}", flush=True)
         return ""
     finally:
         if os.path.exists(wav_path):
@@ -157,8 +170,12 @@ async def health():
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
-    print("WebSocket client connected.")
+    print("WebSocket client connected.", flush=True)
+
+    # Keep the full stream buffer so the WebM header from chunk #1 is never lost
     audio_buffer = bytearray()
+    last_processed_len = 0
+    MIN_NEW_BYTES = 24000  # ~2-3 seconds of new WebM/Opus audio
 
     try:
         while True:
@@ -172,22 +189,29 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             audio_buffer.extend(data)
+            print(
+                f"[WS] Received {len(data)} bytes (total={len(audio_buffer)})",
+                flush=True,
+            )
 
-            # Process audio when enough bytes arrive (~2-3 seconds of webm audio)
-            if len(audio_buffer) >= 24000:
+            # Process whenever enough NEW bytes have arrived
+            if len(audio_buffer) - last_processed_len >= MIN_NEW_BYTES:
                 chunk_bytes = bytes(audio_buffer)
-                loop = asyncio.get_event_loop()
+                last_processed_len = len(audio_buffer)
+                loop = asyncio.get_running_loop()
                 text = await loop.run_in_executor(
                     None, transcribe_audio_bytes, chunk_bytes
                 )
                 if text:
                     await websocket.send_text(json.dumps({"text": text}))
-                audio_buffer.clear()
+                    print(f"[WS] Sent text to client: {repr(text)}", flush=True)
+                else:
+                    print("[WS] Transcription empty, nothing sent.", flush=True)
 
     except WebSocketDisconnect:
-        print("WebSocket client disconnected.")
+        print("WebSocket client disconnected.", flush=True)
     except Exception as e:
-        print(f"WebSocket error: {e}")
+        print(f"[WS ERROR] {e}", flush=True)
     finally:
         audio_buffer.clear()
-        print("WebSocket session closed.")
+        print("WebSocket session closed.", flush=True)
