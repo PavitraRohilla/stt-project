@@ -154,3 +154,83 @@ export default function App() {
       </div>
     </div>
   );
+}
+
+const styles = {
+  page: {
+    minHeight: "100vh",
+    width: "100%",
+    backgroundColor: "#000000",
+    color: "#ffffff",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: "20px",
+    boxSizing: "border-box",
+    fontFamily: "system-ui, -apple-system, sans-serif",
+  },
+  container: {
+    width: "100%",
+    maxWidth: "780px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "16px",
+  },
+  header: {
+    display: "flex",
+    alignItems: "center",
+    gap: "10px",
+  },
+  dot: {
+    width: "10px",
+    height: "10px",
+    borderRadius: "50%",
+    transition: "all 0.2s ease",
+  },
+  statusText: {
+    fontSize: "14px",
+    color: "#a1a1aa",
+    letterSpacing: "0.3px",
+  },
+  textarea: {
+    width: "100%",
+    height: "360px",
+    backgroundColor: "#09090b",
+    color: "#f4f4f5",
+    border: "1px solid #27272a",
+    borderRadius: "12px",
+    padding: "18px",
+    fontSize: "16px",
+    lineHeight: "1.6",
+    resize: "vertical",
+    outline: "none",
+    boxSizing: "border-box",
+    overflowY: "auto",
+  },
+  controls: {
+    display: "flex",
+    gap: "12px",
+  },
+  btn: {
+    padding: "12px 28px",
+    borderRadius: "10px",
+    fontSize: "15px",
+    fontWeight: "600",
+    cursor: "pointer",
+    border: "1px solid transparent",
+    transition: "opacity 0.2s ease",
+  },
+  startBtn: {
+    backgroundColor: "#ffffff",
+    color: "#000000",
+  },
+  stopBtn: {
+    backgroundColor: "#dc2626",
+    color: "#ffffff",
+  },
+  clearBtn: {
+    backgroundColor: "#18181b",
+    color: "#e4e4e7",
+    borderColor: "#27272a",
+  },
+};
