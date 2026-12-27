@@ -9,6 +9,7 @@ from typing import Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.websockets import WebSocketState
 import spacy
 import torch
 
@@ -158,11 +159,12 @@ def transcribe_audio_bytes(webm_bytes: bytes) -> str:
 
 
 async def keep_alive(websocket: WebSocket):
-    """Send a silent ping every 10s so Railway proxy doesn't drop the connection."""
+    """Send a silent ping every 10s only while socket is actively connected."""
     try:
-        while True:
+        while websocket.client_state == WebSocketState.CONNECTED:
             await asyncio.sleep(10)
-            await websocket.send_text(json.dumps({"type": "ping"}))
+            if websocket.client_state == WebSocketState.CONNECTED:
+                await websocket.send_text(json.dumps({"type": "ping"}))
     except Exception:
         pass
 
@@ -222,8 +224,12 @@ async def websocket_endpoint(websocket: WebSocket):
                     last_sent_text = full_text
 
                     if new_part:
-                        await websocket.send_text(json.dumps({"text": new_part}))
-                        print(f"[WS] Sent NEW text: {repr(new_part)}", flush=True)
+                        if websocket.client_state == WebSocketState.CONNECTED:
+                            await websocket.send_text(json.dumps({"text": new_part}))
+                            print(f"[WS] Sent NEW text: {repr(new_part)}", flush=True)
+                        else:
+                            print("[WS] Client already disconnected before send.", flush=True)
+                            break
 
     except WebSocketDisconnect:
         print("WebSocket client disconnected.", flush=True)
