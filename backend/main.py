@@ -172,9 +172,9 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     print("WebSocket client connected.", flush=True)
 
-    # Keep the full stream buffer so the WebM header from chunk #1 is never lost
     audio_buffer = bytearray()
     last_processed_len = 0
+    last_sent_text = ""
     MIN_NEW_BYTES = 24000  # ~2-3 seconds of new WebM/Opus audio
 
     try:
@@ -194,19 +194,24 @@ async def websocket_endpoint(websocket: WebSocket):
                 flush=True,
             )
 
-            # Process whenever enough NEW bytes have arrived
             if len(audio_buffer) - last_processed_len >= MIN_NEW_BYTES:
                 chunk_bytes = bytes(audio_buffer)
                 last_processed_len = len(audio_buffer)
                 loop = asyncio.get_running_loop()
-                text = await loop.run_in_executor(
+                full_text = await loop.run_in_executor(
                     None, transcribe_audio_bytes, chunk_bytes
                 )
-                if text:
-                    await websocket.send_text(json.dumps({"text": text}))
-                    print(f"[WS] Sent text to client: {repr(text)}", flush=True)
-                else:
-                    print("[WS] Transcription empty, nothing sent.", flush=True)
+                if full_text and full_text != last_sent_text:
+                    # Sirf naya part send karein taaki repetition na ho
+                    if full_text.startswith(last_sent_text):
+                        new_part = full_text[len(last_sent_text) :].strip()
+                    else:
+                        new_part = full_text
+                    last_sent_text = full_text
+
+                    if new_part:
+                        await websocket.send_text(json.dumps({"text": new_part}))
+                        print(f"[WS] Sent NEW text: {repr(new_part)}", flush=True)
 
     except WebSocketDisconnect:
         print("WebSocket client disconnected.", flush=True)
