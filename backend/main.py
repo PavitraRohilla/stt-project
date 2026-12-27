@@ -6,6 +6,7 @@ import warnings
 import tempfile
 import threading
 import subprocess
+from difflib import SequenceMatcher
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -15,10 +16,8 @@ from starlette.websockets import WebSocketState
 import spacy
 import torch
 
-# Hide harmless PyTorch CPU pin_memory warning
 warnings.filterwarnings("ignore", message=".*pin_memory.*")
 
-# Global model references + thread locks (guaranteed single load)
 asr_model = None
 nlp = None
 asr_lock = threading.Lock()
@@ -87,7 +86,6 @@ app.add_middleware(
 
 
 def mask_pii(text: str) -> str:
-    """Redact person names, card numbers, and street addresses with ****."""
     if not text:
         return text
 
@@ -105,9 +103,6 @@ def mask_pii(text: str) -> str:
 
 
 def convert_webm_to_wav(webm_bytes: bytes, max_seconds: Optional[float] = None) -> Optional[str]:
-    """Convert incoming WebM/Opus bytes to 16kHz mono WAV.
-    If max_seconds is given, decode from the END (sliding window) using -sseof.
-    """
     in_path = None
     out_path = None
     try:
@@ -116,10 +111,7 @@ def convert_webm_to_wav(webm_bytes: bytes, max_seconds: Optional[float] = None) 
             in_path = in_file.name
 
         out_path = in_path.replace(".webm", ".wav")
-        cmd = ["ffmpeg", "-y"]
-        if max_seconds:
-            cmd += ["-sseof", f"-{max_seconds}"]
-        cmd += ["-i", in_path, "-ac", "1", "-ar", "16000", "-f", "wav", out_path]
+        cmd = ["ffmpeg", "-y", "-i", in_path, "-ac", "1", "-ar", "16000", "-f", "wav", out_path]
 
         result = subprocess.run(
             cmd,
@@ -127,11 +119,35 @@ def convert_webm_to_wav(webm_bytes: bytes, max_seconds: Optional[float] = None) 
             stderr=subprocess.PIPE,
             timeout=20,
         )
-        if result.returncode == 0 and os.path.exists(out_path):
-            return out_path
-        err_msg = result.stderr.decode("utf-8", errors="ignore").strip()
-        print(f"[FFMPEG ERROR] returncode={result.returncode}: {err_msg[-300:]}", flush=True)
-        return None
+        if result.returncode != 0 or not os.path.exists(out_path):
+            err_msg = result.stderr.decode("utf-8", errors="ignore").strip()
+            print(f"[FFMPEG ERROR] returncode={result.returncode}: {err_msg[-300:]}", flush=True)
+            return None
+
+        # Trim last max_seconds cleanly from the decoded WAV (avoids WebM keyframe seek bugs)
+        if max_seconds:
+            trimmed_path = in_path.replace(".webm", "_trim.wav")
+            trim_res = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-sseof",
+                    f"-{max_seconds}",
+                    "-i",
+                    out_path,
+                    "-c",
+                    "copy",
+                    trimmed_path,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+            if trim_res.returncode == 0 and os.path.exists(trimmed_path):
+                os.remove(out_path)
+                return trimmed_path
+
+        return out_path
     except Exception as e:
         print(f"[FFMPEG EXCEPTION] {e}", flush=True)
         return None
@@ -140,8 +156,7 @@ def convert_webm_to_wav(webm_bytes: bytes, max_seconds: Optional[float] = None) 
             os.remove(in_path)
 
 
-def transcribe_window(webm_bytes: bytes, window_sec: float = 8.0) -> str:
-    """Transcribe only the latest window_sec of audio for speed + accuracy."""
+def transcribe_window(webm_bytes: bytes, window_sec: float = 10.0) -> str:
     wav_path = convert_webm_to_wav(webm_bytes, max_seconds=window_sec)
     if not wav_path:
         return ""
@@ -166,38 +181,70 @@ def transcribe_window(webm_bytes: bytes, window_sec: float = 8.0) -> str:
 
 
 def merge_transcript(finalized: str, new_chunk: str) -> str:
-    """Merge a new sliding-window transcript onto finalized text without repeating overlapping words."""
+    """Fuzzy overlap merge so corrected tail words never trigger full-sentence repetition."""
     if not new_chunk:
         return finalized
     if not finalized:
         return new_chunk
 
-    fin_words = finalized.split()
-    new_words = new_chunk.split()
-
     def norm(w: str) -> str:
         return re.sub(r"[^a-z0-9]", "", w.lower())
 
-    # Check the longest suffix of finalized that matches a prefix of new_chunk
-    max_overlap = min(len(fin_words), len(new_words), 20)
-    best_overlap = 0
-    for k in range(max_overlap, 0, -1):
-        if all(norm(fin_words[-k + i]) == norm(new_words[i]) for i in range(k)):
-            best_overlap = k
-            break
+    fin_words = finalized.split()
+    new_words = new_chunk.split()
 
-    if best_overlap > 0:
-        return " ".join(fin_words + new_words[best_overlap:])
+    # Exact duplicate / subset check
+    fin_norm = " ".join(norm(w) for w in fin_words)
+    new_norm = " ".join(norm(w) for w in new_words)
+    if new_norm and new_norm in fin_norm:
+        return finalized
+
+    # Fuzzy suffix-prefix overlap check (handles slight word corrections like "city" -> "six-seater")
+    max_k = min(len(fin_words), len(new_words), 40)
+    best_k = 0
+    best_ratio = 0.0
+
+    for k in range(max_k, 2, -1):
+        tail = " ".join(norm(w) for w in fin_words[-k:])
+        head = " ".join(norm(w) for w in new_words[:k])
+        ratio = SequenceMatcher(None, tail, head).ratio()
+        if ratio >= 0.72 and ratio > best_ratio:
+            best_ratio = ratio
+            best_k = k
+
+    if best_k > 0:
+        return " ".join(fin_words + new_words[best_k:])
+
+    # If the new chunk starts with the exact same sentence opening as finalized, keep the longer/newer one
+    if len(new_words) >= 6 and SequenceMatcher(
+        None,
+        " ".join(norm(w) for w in fin_words[:6]),
+        " ".join(norm(w) for w in new_words[:6]),
+    ).ratio() >= 0.8:
+        return new_chunk if len(new_words) >= len(fin_words) else finalized
+
     return finalized + " " + new_chunk
 
 
-async def keep_alive(websocket: WebSocket):
-    """Send a silent ping every 10s only while socket is actively connected."""
+async def safe_send_json(websocket: WebSocket, send_lock: asyncio.Lock, payload: dict) -> bool:
+    """Thread/task-safe WebSocket send that never raises on an already-closed socket."""
+    async with send_lock:
+        if websocket.client_state != WebSocketState.CONNECTED:
+            return False
+        try:
+            await websocket.send_text(json.dumps(payload))
+            return True
+        except Exception:
+            return False
+
+
+async def keep_alive(websocket: WebSocket, send_lock: asyncio.Lock):
     try:
         while websocket.client_state == WebSocketState.CONNECTED:
             await asyncio.sleep(10)
-            if websocket.client_state == WebSocketState.CONNECTED:
-                await websocket.send_text(json.dumps({"type": "ping"}))
+            sent = await safe_send_json(websocket, send_lock, {"type": "ping"})
+            if not sent:
+                break
     except Exception:
         pass
 
@@ -217,13 +264,13 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     print("WebSocket client connected.", flush=True)
 
-    ping_task = asyncio.create_task(keep_alive(websocket))
+    send_lock = asyncio.Lock()
+    ping_task = asyncio.create_task(keep_alive(websocket, send_lock))
 
     audio_buffer = bytearray()
     last_processed_len = 0
     finalized_text = ""
-    # ~4 seconds of new audio triggers a window pass; window looks back 8s for overlap & full context
-    MIN_NEW_BYTES = 32000
+    MIN_NEW_BYTES = 36000  # ~4.5s of new audio
 
     try:
         while True:
@@ -244,19 +291,21 @@ async def websocket_endpoint(websocket: WebSocket):
                 last_processed_len = len(audio_buffer)
                 loop = asyncio.get_running_loop()
                 window_text = await loop.run_in_executor(
-                    None, transcribe_window, chunk_bytes, 8.0
+                    None, transcribe_window, chunk_bytes, 10.0
                 )
                 if window_text:
                     merged = merge_transcript(finalized_text, window_text)
                     if merged != finalized_text:
                         finalized_text = merged
-                        if websocket.client_state == WebSocketState.CONNECTED:
-                            await websocket.send_text(
-                                json.dumps({"type": "transcript", "text": finalized_text})
-                            )
+                        sent = await safe_send_json(
+                            websocket,
+                            send_lock,
+                            {"type": "transcript", "text": finalized_text},
+                        )
+                        if sent:
                             print(f"[WS] Sent merged ({len(finalized_text)} chars)", flush=True)
                         else:
-                            print("[WS] Client disconnected before send.", flush=True)
+                            print("[WS] Client already closed before send.", flush=True)
                             break
 
     except WebSocketDisconnect:
