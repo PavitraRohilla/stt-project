@@ -38,6 +38,7 @@ export default function App() {
   const [transcript, setTranscript] = useState([]);
   const [partialText, setPartialText] = useState("");
   const [listeningState, setListeningState] = useState("idle"); // 'listening' | 'idle' | 'error'
+  const [isPaused, setIsPaused] = useState(false);
   const [errorReason, setErrorReason] = useState("");
   const [wsState, setWsState] = useState("connecting"); // 'connected' | 'reconnecting' | 'disconnected'
   const [networkState, setNetworkState] = useState({
@@ -63,6 +64,7 @@ export default function App() {
   const pingTimerRef = useRef(null);
   const reconnectAttemptsRef = useRef(0);
   const isUnmountingRef = useRef(false);
+  const isPausedRef = useRef(false);
   const transcriptEndRef = useRef(null);
 
   const saveHotelInfo = (e) => {
@@ -210,9 +212,9 @@ export default function App() {
     }
   }, []);
 
-  // Connect WebSocket with keepalive heartbeat & exponential backoff
+  // Connect WebSocket with keepalive heartbeat & fast reconnect (0.5s - 1.5s)
   const connectWebSocket = useCallback(() => {
-    if (isUnmountingRef.current) return;
+    if (isUnmountingRef.current || isPausedRef.current) return;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
 
     setWsState(reconnectAttemptsRef.current === 0 ? "connecting" : "reconnecting");
@@ -238,7 +240,7 @@ export default function App() {
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-        if (data.type === "pong") return;
+        if (data.type === "pong" || data.type === "ping") return;
 
         if (data.text) {
           if (data.is_final) {
@@ -262,15 +264,17 @@ export default function App() {
     };
 
     ws.onerror = () => {
-      setWsState("reconnecting");
+      if (!isPausedRef.current) {
+        setWsState("reconnecting");
+      }
     };
 
     ws.onclose = () => {
       clearInterval(pingTimerRef.current);
-      if (isUnmountingRef.current) return;
+      if (isUnmountingRef.current || isPausedRef.current) return;
 
       setWsState("reconnecting");
-      const delay = Math.min(1000 * Math.pow(1.5, reconnectAttemptsRef.current), 8000);
+      const delay = Math.min(500 * Math.pow(1.2, reconnectAttemptsRef.current), 1500);
       reconnectAttemptsRef.current += 1;
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = setTimeout(connectWebSocket, delay);
@@ -280,6 +284,8 @@ export default function App() {
   // Start Mic Capture
   const startListening = useCallback(async () => {
     try {
+      reconnectAttemptsRef.current = 0;
+      clearTimeout(reconnectTimerRef.current);
       connectWebSocket();
 
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -319,6 +325,32 @@ export default function App() {
     }
   }, [connectWebSocket]);
 
+  // Manual Pause / Resume toggle
+  const toggleListening = () => {
+    if (isPausedRef.current) {
+      // Resume instantly
+      isPausedRef.current = false;
+      setIsPaused(false);
+      reconnectAttemptsRef.current = 0;
+      clearTimeout(reconnectTimerRef.current);
+      startListening();
+    } else {
+      // Pause
+      isPausedRef.current = true;
+      setIsPaused(true);
+      clearTimeout(reconnectTimerRef.current);
+      clearInterval(pingTimerRef.current);
+      stopAudio();
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setListeningState("idle");
+      setWsState("disconnected");
+      setPartialText("");
+    }
+  };
+
   // Auto-start on launch
   useEffect(() => {
     isUnmountingRef.current = false;
@@ -344,6 +376,13 @@ export default function App() {
         color: "#dc2626",
         title: "DEVICE ISSUE",
         sub: errorReason || "Audio error",
+      };
+    }
+    if (isPaused) {
+      return {
+        color: "#6b7280",
+        title: "DEVICE PAUSED",
+        sub: "Tap LISTENING to resume",
       };
     }
     if (wsState === "reconnecting" || wsState === "connecting") {
@@ -391,7 +430,10 @@ export default function App() {
       <div style={styles.transcriptCard}>
         <div style={styles.transcriptHeader}>
           <span style={styles.transcriptTitle}>LIVE TRANSCRIPT</span>
-          <div style={styles.listeningBadge}>
+          <div
+            style={{ ...styles.listeningBadge, cursor: "pointer" }}
+            onClick={toggleListening}
+          >
             <span
               style={{
                 color:
@@ -424,7 +466,9 @@ export default function App() {
         <div style={styles.transcriptBody}>
           {transcript.length === 0 && !partialText && (
             <div style={styles.emptyTranscript}>
-              {wsState === "connected"
+              {isPaused
+                ? "Paused — tap NOT LISTENING to resume."
+                : wsState === "connected"
                 ? "Waiting for speech..."
                 : "Connecting to server..."}
             </div>
