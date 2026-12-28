@@ -24,7 +24,7 @@ model_lock = threading.Lock()
 nlp_lock = threading.Lock()
 
 SAMPLE_RATE = 16000
-CHUNK_SECONDS = 4.0       # 4s windows give solid phrase context
+CHUNK_SECONDS = 5.0       # 5s windows give better phrase context and fewer cut-offs
 SILENCE_RMS = 0.008       # Skip near-silence before inference
 
 CARD_REGEX = re.compile(r"\b(?:\d[ -]*?){13,16}\b")
@@ -33,6 +33,17 @@ ADDRESS_REGEX = re.compile(
     r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Sector|Block|Nagar|Colony)\b\.?",
     re.IGNORECASE,
 )
+
+PII_WHITELIST = {
+    "english",
+    "channel",
+    "english channel",
+    "mr. english channel",
+    "hotel",
+    "lobby",
+    "breakfast",
+    "podcast",
+}
 
 
 def get_spacy_model():
@@ -92,7 +103,11 @@ def mask_pii(text: str) -> str:
 
     model = get_spacy_model()
     doc = model(masked)
-    entities_to_mask = [ent for ent in doc.ents if ent.label_ in ("PERSON",)]
+    entities_to_mask = [
+        ent for ent in doc.ents
+        if ent.label_ in ("PERSON",)
+        and ent.text.strip().lower() not in PII_WHITELIST
+    ]
 
     for ent in sorted(entities_to_mask, key=lambda e: e.start_char, reverse=True):
         masked = masked[: ent.start_char] + "****" + masked[ent.end_char :]
