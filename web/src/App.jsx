@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 
-const WS_URL = "wss://your-username--hotel-call-stt-gpu-fastapi-app.modal.run/ws";
+const WS_URL = "wss://stt-project-production-3a32140c.up.railway.app/ws";
 const PROMPTS = [
   "Would you like help with your luggage?",
   "Do you have a reservation under your name?",
