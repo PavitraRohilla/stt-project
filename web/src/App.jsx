@@ -1,241 +1,758 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 
-const RAILWAY_URL =
-  import.meta.env.VITE_API_URL || "https://stt-project-production-3a32140c.up.railway.app";
+const WS_URL = "wss://stt-project-production-3a32140c.up.railway.app/ws";
 
-// Convert https:// to wss:// for WebSocket connection
-const WS_URL = RAILWAY_URL.replace(/^https?:\/\//, "wss://") + "/ws";
+const PROMPTS = [
+  "Would you like help with your luggage?",
+  "Do you have a reservation under your name?",
+  "May I see a valid photo ID and payment card?",
+  "Breakfast is served from 6:30 AM to 9:30 AM in the lobby.",
+  "Is there anything else I can assist you with during your stay?",
+];
+
+const PROMPT_INTERVAL_SEC = 30;
+const TARGET_SAMPLE_RATE = 16000;
+const STORAGE_KEY = "suniyo_hotel_info";
 
 export default function App() {
-  const [isRecording, setIsRecording] = useState(false);
-  const [transcript, setTranscript] = useState("");
-  const [status, setStatus] = useState("Ready");
-
-  const socketRef = useRef(null);
-  const mediaRecorderRef = useRef(null);
-  const streamRef = useRef(null);
-  const textareaRef = useRef(null);
-  const isRecordingRef = useRef(false);
-
-  // Auto-scroll textarea to bottom when new text arrives
-  useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.scrollTop = textareaRef.current.scrollHeight;
+  // Dynamic Hotel Info (persisted per device via localStorage)
+  const [hotelInfo, setHotelInfo] = useState(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      return saved ? JSON.parse(saved) : { name: "", location: "" };
+    } catch {
+      return { name: "", location: "" };
     }
-  }, [transcript]);
+  });
+  const [showSetup, setShowSetup] = useState(() => {
+    try {
+      return !localStorage.getItem(STORAGE_KEY);
+    } catch {
+      return true;
+    }
+  });
+  const [draftName, setDraftName] = useState(hotelInfo.name);
+  const [draftLocation, setDraftLocation] = useState(hotelInfo.location);
 
-  // Cleanup on unmount
+  // UI & Status States
+  const [transcript, setTranscript] = useState([]);
+  const [partialText, setPartialText] = useState("");
+  const [listeningState, setListeningState] = useState("idle"); // 'listening' | 'idle' | 'error'
+  const [errorReason, setErrorReason] = useState("");
+  const [wsState, setWsState] = useState("connecting"); // 'connected' | 'reconnecting' | 'disconnected'
+  const [networkState, setNetworkState] = useState({
+    online: navigator.onLine,
+    label: navigator.onLine ? "Wi-Fi connected" : "NO NETWORK",
+  });
+
+  // Prompt Rotation
+  const [promptIndex, setPromptIndex] = useState(0);
+  const [countdown, setCountdown] = useState(PROMPT_INTERVAL_SEC);
+
+  // Battery Overlay (< 50%)
+  const [batteryLevel, setBatteryLevel] = useState(100);
+  const [isCharging, setIsCharging] = useState(false);
+  const [batteryDismissed, setBatteryDismissed] = useState(false);
+
+  // Refs for audio & socket lifecycle
+  const wsRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const streamRef = useRef(null);
+  const processorRef = useRef(null);
+  const reconnectTimerRef = useRef(null);
+  const pingTimerRef = useRef(null);
+  const reconnectAttemptsRef = useRef(0);
+  const isUnmountingRef = useRef(false);
+  const transcriptEndRef = useRef(null);
+
+  const saveHotelInfo = (e) => {
+    e.preventDefault();
+    if (!draftName.trim() || !draftLocation.trim()) return;
+    const updated = {
+      name: draftName.trim().toUpperCase(),
+      location: draftLocation.trim(),
+    };
+    setHotelInfo(updated);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+    setShowSetup(false);
+  };
+
+  // Auto-scroll to newest transcript
   useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [transcript, partialText]);
+
+  // 1. Prompt Rotation (independent of transcript updates)
+  useEffect(() => {
+    if (PROMPTS.length === 0) return;
+    const timer = setInterval(() => {
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          setPromptIndex((idx) => (idx + 1) % PROMPTS.length);
+          return PROMPT_INTERVAL_SEC;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // 2. Network Monitoring
+  useEffect(() => {
+    const updateNetwork = () => {
+      const online = navigator.onLine;
+      const conn =
+        navigator.connection ||
+        navigator.mozConnection ||
+        navigator.webkitConnection;
+      let label = "NO NETWORK";
+      if (online) {
+        if (conn?.type === "wifi") label = "Wi-Fi connected";
+        else if (conn?.type === "cellular") label = "Cellular connected";
+        else label = "Connected";
+      }
+      setNetworkState({ online, label });
+    };
+
+    updateNetwork();
+    window.addEventListener("online", updateNetwork);
+    window.addEventListener("offline", updateNetwork);
     return () => {
-      stopRecording();
+      window.removeEventListener("online", updateNetwork);
+      window.removeEventListener("offline", updateNetwork);
     };
   }, []);
 
-  const startRecording = async () => {
-    try {
-      setStatus("Connecting...");
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
+  // 3. Battery Monitoring (< 50% triggers red overlay; 50% does NOT)
+  useEffect(() => {
+    let batteryObj = null;
 
-      const ws = new WebSocket(WS_URL);
-      socketRef.current = ws;
+    const updateBattery = () => {
+      if (!batteryObj) return;
+      const pct = Math.round(batteryObj.level * 100);
+      setBatteryLevel(pct);
+      setIsCharging(batteryObj.charging);
+      if (pct >= 50) {
+        setBatteryDismissed(false);
+      }
+    };
 
-      ws.onopen = () => {
-        setStatus("Listening...");
-        setIsRecording(true);
-        isRecordingRef.current = true;
-
-        const mediaRecorder = new MediaRecorder(stream, {
-          mimeType: "audio/webm",
-        });
-        mediaRecorderRef.current = mediaRecorder;
-
-        mediaRecorder.ondataavailable = (event) => {
-          if (event.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-            ws.send(event.data);
-          }
-        };
-
-        // Send audio chunks every 500ms
-        mediaRecorder.start(500);
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data.type === "ping") return;
-          const text = data.text || data.transcript || "";
-          if (text) {
-            // Replace mode: zero repetition, auto-corrects earlier words
-            setTranscript(text);
-          }
-        } catch {
-          if (event.data) {
-            setTranscript(event.data);
-          }
-        }
-      };
-
-      ws.onerror = (err) => {
-        console.error("WebSocket Error:", err);
-        setStatus("Connection Error");
-        stopRecording();
-      };
-
-      ws.onclose = () => {
-        if (isRecordingRef.current) {
-          setStatus("Disconnected");
-          setIsRecording(false);
-          isRecordingRef.current = false;
-        }
-      };
-    } catch (err) {
-      console.error("Microphone Error:", err);
-      setStatus("Microphone access denied");
+    if (navigator.getBattery) {
+      navigator.getBattery().then((b) => {
+        batteryObj = b;
+        updateBattery();
+        b.addEventListener("levelchange", updateBattery);
+        b.addEventListener("chargingchange", updateBattery);
+      });
     }
+
+    // Re-show warning after 15s if temporarily dismissed while still < 50%
+    const recheck = setInterval(() => {
+      if (batteryLevel < 50 && !isCharging) {
+        setBatteryDismissed(false);
+      }
+    }, 15000);
+
+    return () => {
+      clearInterval(recheck);
+      if (batteryObj) {
+        batteryObj.removeEventListener("levelchange", updateBattery);
+        batteryObj.removeEventListener("chargingchange", updateBattery);
+      }
+    };
+  }, [batteryLevel, isCharging]);
+
+  // Helper: downsample Float32 audio to 16kHz Int16 PCM
+  const downsampleToInt16 = (buffer, inputSampleRate) => {
+    if (inputSampleRate === TARGET_SAMPLE_RATE) {
+      const result = new Int16Array(buffer.length);
+      for (let i = 0; i < buffer.length; i++) {
+        const s = Math.max(-1, Math.min(1, buffer[i]));
+        result[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return result;
+    }
+    const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
+    const newLength = Math.round(buffer.length / ratio);
+    const result = new Int16Array(newLength);
+    let offsetResult = 0;
+    let offsetBuffer = 0;
+    while (offsetResult < result.length) {
+      const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+      let accum = 0;
+      let count = 0;
+      for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
+        accum += buffer[i];
+        count++;
+      }
+      const s = Math.max(-1, Math.min(1, accum / (count || 1)));
+      result[offsetResult] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      offsetResult++;
+      offsetBuffer = nextOffsetBuffer;
+    }
+    return result;
   };
 
-  const stopRecording = () => {
-    isRecordingRef.current = false;
-    if (
-      mediaRecorderRef.current &&
-      mediaRecorderRef.current.state !== "inactive"
-    ) {
-      mediaRecorderRef.current.stop();
+  // Stop audio capture cleanly
+  const stopAudio = useCallback(() => {
+    if (processorRef.current) {
+      processorRef.current.disconnect();
+      processorRef.current.onaudioprocess = null;
+      processorRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
     }
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
-    if (socketRef.current) {
-      socketRef.current.close();
-      socketRef.current = null;
-    }
-    setIsRecording(false);
-    setStatus("Stopped");
-  };
+  }, []);
 
-  const clearTranscript = () => {
-    setTranscript("");
-    setStatus(isRecording ? "Listening..." : "Ready");
-  };
+  // Connect WebSocket with keepalive heartbeat & exponential backoff
+  const connectWebSocket = useCallback(() => {
+    if (isUnmountingRef.current) return;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+
+    setWsState(reconnectAttemptsRef.current === 0 ? "connecting" : "reconnecting");
+
+    const ws = new WebSocket(WS_URL);
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      reconnectAttemptsRef.current = 0;
+      setWsState("connected");
+      setErrorReason("");
+
+      // Ping every 15s so Railway proxy doesn't kill idle sockets
+      clearInterval(pingTimerRef.current);
+      pingTimerRef.current = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 15000);
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data.type === "pong") return;
+
+        if (data.text) {
+          if (data.is_final) {
+            setTranscript((prev) => [
+              ...prev,
+              { id: Date.now() + Math.random(), text: data.text },
+            ]);
+            setPartialText("");
+          } else {
+            setPartialText(data.text);
+          }
+        }
+      } catch {
+        if (typeof event.data === "string" && event.data.trim()) {
+          setTranscript((prev) => [
+            ...prev,
+            { id: Date.now() + Math.random(), text: event.data.trim() },
+          ]);
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      setWsState("reconnecting");
+    };
+
+    ws.onclose = () => {
+      clearInterval(pingTimerRef.current);
+      if (isUnmountingRef.current) return;
+
+      setWsState("reconnecting");
+      const delay = Math.min(1000 * Math.pow(1.5, reconnectAttemptsRef.current), 8000);
+      reconnectAttemptsRef.current += 1;
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = setTimeout(connectWebSocket, delay);
+    };
+  }, []);
+
+  // Start Mic Capture
+  const startListening = useCallback(async () => {
+    try {
+      connectWebSocket();
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+      streamRef.current = stream;
+
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      audioCtxRef.current = audioCtx;
+      const source = audioCtx.createMediaStreamSource(stream);
+
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      processorRef.current = processor;
+
+      processor.onaudioprocess = (e) => {
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+        const floatData = e.inputBuffer.getChannelData(0);
+        const pcm16 = downsampleToInt16(floatData, audioCtx.sampleRate);
+        wsRef.current.send(pcm16.buffer);
+      };
+
+      source.connect(processor);
+      processor.connect(audioCtx.destination);
+
+      setListeningState("listening");
+      setErrorReason("");
+    } catch (err) {
+      setListeningState("error");
+      setErrorReason(
+        err?.name === "NotAllowedError" ? "Mic permission denied" : "Mic unavailable"
+      );
+    }
+  }, [connectWebSocket]);
+
+  // Auto-start on launch
+  useEffect(() => {
+    isUnmountingRef.current = false;
+    startListening();
+
+    return () => {
+      isUnmountingRef.current = true;
+      clearTimeout(reconnectTimerRef.current);
+      clearInterval(pingTimerRef.current);
+      stopAudio();
+      if (wsRef.current) {
+        wsRef.current.close();
+      }
+    };
+  }, [startListening, stopAudio]);
+
+  // Derived Status Labels
+  const showBatteryOverlay = batteryLevel < 50 && !batteryDismissed;
+
+  const deviceStatus = (() => {
+    if (listeningState === "error") {
+      return {
+        color: "#dc2626",
+        title: "DEVICE ISSUE",
+        sub: errorReason || "Audio error",
+      };
+    }
+    if (wsState === "reconnecting" || wsState === "connecting") {
+      return {
+        color: "#d97706",
+        title: "CHECK DEVICE",
+        sub: "Reconnecting...",
+      };
+    }
+    return { color: "#16a34a", title: "DEVICE ACTIVE", sub: "Ready" };
+  })();
+
+  const formattedCountdown = `00:${String(countdown).padStart(2, "0")}`;
 
   return (
-    <div style={styles.page}>
-      <div style={styles.container}>
-        <div style={styles.header}>
-          <span
-            style={{
-              ...styles.dot,
-              backgroundColor: isRecording ? "#ef4444" : "#52525b",
-              boxShadow: isRecording ? "0 0 10px #ef4444" : "none",
-            }}
-          />
-          <span style={styles.statusText}>{status}</span>
+    <div style={styles.screen}>
+      {/* 1. Hotel Identity (tap to edit) */}
+      <div
+        style={styles.headerCard}
+        onClick={() => {
+          setDraftName(hotelInfo.name);
+          setDraftLocation(hotelInfo.location);
+          setShowSetup(true);
+        }}
+      >
+        <div style={styles.hotelName}>
+          {hotelInfo.name || "TAP TO SET HOTEL"}
         </div>
-
-        <textarea
-          ref={textareaRef}
-          value={transcript}
-          onChange={(e) => setTranscript(e.target.value)}
-          placeholder="Transcript will appear here..."
-          style={styles.textarea}
-        />
-
-        <div style={styles.controls}>
-          {!isRecording ? (
-            <button onClick={startRecording} style={{ ...styles.btn, ...styles.startBtn }}>
-              Start
-            </button>
-          ) : (
-            <button onClick={stopRecording} style={{ ...styles.btn, ...styles.stopBtn }}>
-              Stop
-            </button>
-          )}
-          <button onClick={clearTranscript} style={{ ...styles.btn, ...styles.clearBtn }}>
-            Clear
-          </button>
+        <div style={styles.hotelLocation}>
+          {hotelInfo.location || "City, State"}
         </div>
       </div>
+
+      {/* 2. Suggested Prompt */}
+      <div style={styles.promptCard}>
+        <div style={styles.promptLabel}>SUGGESTED PROMPT</div>
+        <div style={styles.promptAction}>Ask the guest:</div>
+        <div style={styles.promptText}>
+          {PROMPTS.length > 0 ? `"${PROMPTS[promptIndex]}"` : "No prompt available"}
+        </div>
+        <div style={styles.countdown}>Next prompt in {formattedCountdown}</div>
+      </div>
+
+      {/* 3. Live Transcript */}
+      <div style={styles.transcriptCard}>
+        <div style={styles.transcriptHeader}>
+          <span style={styles.transcriptTitle}>LIVE TRANSCRIPT</span>
+          <div style={styles.listeningBadge}>
+            <span
+              style={{
+                color:
+                  listeningState === "error" || listeningState === "listening"
+                    ? "#dc2626"
+                    : "#6b7280",
+                fontWeight: 700,
+                fontSize: 12,
+                letterSpacing: 0.4,
+              }}
+            >
+              {listeningState === "listening"
+                ? "LISTENING"
+                : listeningState === "error"
+                ? "AUDIO ERROR"
+                : "NOT LISTENING"}
+            </span>
+            <span
+              style={{
+                ...styles.statusDot,
+                backgroundColor:
+                  listeningState === "listening" || listeningState === "error"
+                    ? "#dc2626"
+                    : "#6b7280",
+              }}
+            />
+          </div>
+        </div>
+
+        <div style={styles.transcriptBody}>
+          {transcript.length === 0 && !partialText && (
+            <div style={styles.emptyTranscript}>
+              {wsState === "connected"
+                ? "Waiting for speech..."
+                : "Connecting to server..."}
+            </div>
+          )}
+          {transcript.map((item) => (
+            <div key={item.id} style={styles.transcriptLine}>
+              {item.text}
+            </div>
+          ))}
+          {partialText && <div style={styles.partialLine}>{partialText}</div>}
+          <div ref={transcriptEndRef} />
+        </div>
+      </div>
+
+      {/* 4. Bottom Status Strip */}
+      <div style={styles.statusStrip}>
+        <div style={styles.statusItem}>
+          <span
+            style={{ ...styles.bigDot, backgroundColor: deviceStatus.color }}
+          />
+          <div>
+            <div style={styles.statusTitle}>{deviceStatus.title}</div>
+            <div style={styles.statusSub}>{deviceStatus.sub}</div>
+          </div>
+        </div>
+
+        <div style={styles.statusItem}>
+          <span
+            style={{
+              ...styles.bigDot,
+              backgroundColor: networkState.online ? "#16a34a" : "#dc2626",
+            }}
+          />
+          <div>
+            <div style={styles.statusTitle}>NETWORK</div>
+            <div style={styles.statusSub}>{networkState.label}</div>
+          </div>
+        </div>
+      </div>
+
+      {/* 5. First-Time / Edit Hotel Setup Modal */}
+      {showSetup && (
+        <div
+          style={{
+            ...styles.batteryOverlay,
+            backgroundColor: "rgba(17, 24, 39, 0.78)",
+          }}
+        >
+          <form onSubmit={saveHotelInfo} style={styles.batteryModal}>
+            <div style={styles.batteryTitle}>Setup Hotel</div>
+            <input
+              type="text"
+              placeholder="Hotel Name (e.g., Sunset Inn)"
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              style={styles.input}
+              required
+            />
+            <input
+              type="text"
+              placeholder="City, State (e.g., Fremont, California)"
+              value={draftLocation}
+              onChange={(e) => setDraftLocation(e.target.value)}
+              style={{ ...styles.input, marginBottom: "16px" }}
+              required
+            />
+            <button
+              type="submit"
+              style={{ ...styles.batteryBtn, backgroundColor: "#2563eb" }}
+            >
+              Save
+            </button>
+            {hotelInfo.name && (
+              <button
+                type="button"
+                onClick={() => setShowSetup(false)}
+                style={{
+                  ...styles.batteryBtn,
+                  backgroundColor: "#e5e7eb",
+                  color: "#111827",
+                  marginTop: "8px",
+                }}
+              >
+                Cancel
+              </button>
+            )}
+          </form>
+        </div>
+      )}
+
+      {/* 6. Battery Warning Overlay (< 50%) */}
+      {showBatteryOverlay && (
+        <div style={styles.batteryOverlay}>
+          <div style={styles.batteryModal}>
+            <div style={styles.batteryIcon}>!</div>
+            <div style={styles.batteryTitle}>Connect to charger</div>
+            <div style={styles.batteryBody}>
+              Battery is below 50%.
+              <br />
+              Please connect the device to power.
+            </div>
+            <button
+              style={styles.batteryBtn}
+              onClick={() => setBatteryDismissed(true)}
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 const styles = {
-  page: {
-    minHeight: "100vh",
-    width: "100%",
-    backgroundColor: "#000000",
-    color: "#ffffff",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    padding: "20px",
-    boxSizing: "border-box",
-    fontFamily: "system-ui, -apple-system, sans-serif",
-  },
-  container: {
-    width: "100%",
-    maxWidth: "780px",
+  screen: {
     display: "flex",
     flexDirection: "column",
-    gap: "16px",
+    height: "100vh",
+    width: "100%",
+    backgroundColor: "#ffffff",
+    padding: "16px",
+    boxSizing: "border-box",
+    gap: "12px",
+    fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, sans-serif",
+    overflow: "hidden",
+    position: "relative",
   },
-  header: {
+  headerCard: {
+    backgroundColor: "#f4f6f9",
+    borderRadius: "12px",
+    padding: "14px 16px",
+    textAlign: "center",
+    flexShrink: 0,
+    cursor: "pointer",
+  },
+  hotelName: {
+    fontSize: "18px",
+    fontWeight: 800,
+    color: "#111827",
+    letterSpacing: "0.5px",
+  },
+  hotelLocation: {
+    fontSize: "13px",
+    color: "#6b7280",
+    marginTop: "2px",
+  },
+  promptCard: {
+    backgroundColor: "#eff6ff",
+    borderRadius: "12px",
+    padding: "14px 16px",
+    flexShrink: 0,
+    minHeight: "110px",
+    display: "flex",
+    flexDirection: "column",
+    justifyContent: "space-between",
+  },
+  promptLabel: {
+    fontSize: "11px",
+    fontWeight: 700,
+    color: "#2563eb",
+    letterSpacing: "0.6px",
+  },
+  promptAction: {
+    fontSize: "14px",
+    fontWeight: 700,
+    color: "#111827",
+    marginTop: "6px",
+  },
+  promptText: {
+    fontSize: "16px",
+    color: "#1f2937",
+    marginTop: "4px",
+    lineHeight: 1.35,
+  },
+  countdown: {
+    fontSize: "11px",
+    color: "#6b7280",
+    textAlign: "right",
+    marginTop: "8px",
+  },
+  transcriptCard: {
+    flex: 1,
+    minHeight: 0,
+    border: "1.5px solid #111827",
+    borderRadius: "14px",
+    padding: "14px",
+    display: "flex",
+    flexDirection: "column",
+    backgroundColor: "#ffffff",
+  },
+  transcriptHeader: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: "10px",
+    flexShrink: 0,
+  },
+  transcriptTitle: {
+    fontSize: "13px",
+    fontWeight: 800,
+    color: "#111827",
+    letterSpacing: "0.4px",
+  },
+  listeningBadge: {
+    display: "flex",
+    alignItems: "center",
+    gap: "6px",
+  },
+  statusDot: {
+    width: "12px",
+    height: "12px",
+    borderRadius: "50%",
+    display: "inline-block",
+  },
+  transcriptBody: {
+    flex: 1,
+    overflowY: "auto",
+    display: "flex",
+    flexDirection: "column",
+    gap: "10px",
+  },
+  transcriptLine: {
+    fontSize: "15px",
+    color: "#111827",
+    lineHeight: 1.45,
+  },
+  partialLine: {
+    fontSize: "15px",
+    color: "#4b5563",
+    fontStyle: "italic",
+    lineHeight: 1.45,
+  },
+  emptyTranscript: {
+    fontSize: "14px",
+    color: "#9ca3af",
+  },
+  statusStrip: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    backgroundColor: "#f4f6f9",
+    borderRadius: "12px",
+    padding: "12px 16px",
+    flexShrink: 0,
+  },
+  statusItem: {
     display: "flex",
     alignItems: "center",
     gap: "10px",
   },
-  dot: {
-    width: "10px",
-    height: "10px",
+  bigDot: {
+    width: "12px",
+    height: "12px",
     borderRadius: "50%",
-    transition: "all 0.2s ease",
+    flexShrink: 0,
   },
-  statusText: {
-    fontSize: "14px",
-    color: "#a1a1aa",
-    letterSpacing: "0.3px",
+  statusTitle: {
+    fontSize: "12px",
+    fontWeight: 800,
+    color: "#111827",
   },
-  textarea: {
+  statusSub: {
+    fontSize: "11px",
+    color: "#6b7280",
+  },
+  input: {
     width: "100%",
-    height: "360px",
-    backgroundColor: "#09090b",
-    color: "#f4f4f5",
-    border: "1px solid #27272a",
-    borderRadius: "12px",
-    padding: "18px",
-    fontSize: "16px",
-    lineHeight: "1.6",
-    resize: "vertical",
-    outline: "none",
+    padding: "10px 12px",
+    marginBottom: "10px",
+    borderRadius: "8px",
+    border: "1px solid #d1d5db",
+    fontSize: "14px",
     boxSizing: "border-box",
-    overflowY: "auto",
   },
-  controls: {
+  batteryOverlay: {
+    position: "fixed",
+    inset: 0,
+    backgroundColor: "rgba(220, 38, 38, 0.78)",
     display: "flex",
-    gap: "12px",
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 9999,
+    padding: "24px",
   },
-  btn: {
-    padding: "12px 28px",
-    borderRadius: "10px",
-    fontSize: "15px",
-    fontWeight: "600",
-    cursor: "pointer",
-    border: "1px solid transparent",
-    transition: "opacity 0.2s ease",
-  },
-  startBtn: {
+  batteryModal: {
     backgroundColor: "#ffffff",
-    color: "#000000",
+    borderRadius: "16px",
+    padding: "28px 24px",
+    width: "100%",
+    maxWidth: "320px",
+    textAlign: "center",
+    boxShadow: "0 12px 32px rgba(0,0,0,0.25)",
   },
-  stopBtn: {
+  batteryIcon: {
+    width: "44px",
+    height: "44px",
+    borderRadius: "50%",
     backgroundColor: "#dc2626",
     color: "#ffffff",
+    fontSize: "24px",
+    fontWeight: 800,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: "12px",
   },
-  clearBtn: {
-    backgroundColor: "#18181b",
-    color: "#e4e4e7",
-    borderColor: "#27272a",
+  batteryTitle: {
+    fontSize: "19px",
+    fontWeight: 800,
+    color: "#111827",
+    marginBottom: "12px",
+  },
+  batteryBody: {
+    fontSize: "14px",
+    color: "#6b7280",
+    lineHeight: 1.5,
+    marginBottom: "20px",
+  },
+  batteryBtn: {
+    backgroundColor: "#dc2626",
+    color: "#ffffff",
+    border: "none",
+    borderRadius: "8px",
+    padding: "12px 0",
+    width: "100%",
+    fontSize: "15px",
+    fontWeight: 700,
+    cursor: "pointer",
   },
 };

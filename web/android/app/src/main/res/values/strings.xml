@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Hotel Call STT</string>
+    <string name="title_activity_main">Hotel Call STT</string>
+    <string name="package_name">com.pavitra.stt</string>
+    <string name="custom_url_scheme">com.pavitra.stt</string>
+</resources>
