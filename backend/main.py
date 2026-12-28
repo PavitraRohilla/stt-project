@@ -11,21 +11,21 @@ from typing import Optional
 
 import numpy as np
 import spacy
-import torch
+from faster_whisper import WhisperModel
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.websockets import WebSocketState
 
-warnings.filterwarnings("ignore", message=".*pin_memory.*")
+warnings.filterwarnings("ignore")
 
-asr_model = None
+whisper_model: Optional[WhisperModel] = None
 nlp = None
-asr_lock = threading.Lock()
+model_lock = threading.Lock()
 nlp_lock = threading.Lock()
 
 SAMPLE_RATE = 16000
-CHUNK_SECONDS = 4.0       # 4s windows give Parakeet real phrase context
-SILENCE_RMS = 0.008       # Skip near-silence to prevent hallucinations
+CHUNK_SECONDS = 4.0       # 4s windows give solid phrase context
+SILENCE_RMS = 0.008       # Skip near-silence before inference
 
 CARD_REGEX = re.compile(r"\b(?:\d[ -]*?){13,16}\b")
 ADDRESS_REGEX = re.compile(
@@ -46,26 +46,20 @@ def get_spacy_model():
     return nlp
 
 
-def get_asr_model():
-    global asr_model
-    if asr_model is None:
-        with asr_lock:
-            if asr_model is None:
-                print(
-                    "Loading NVIDIA Parakeet model (nvidia/parakeet-tdt-0.6b-v3)...",
-                    flush=True,
+def get_whisper_model() -> WhisperModel:
+    global whisper_model
+    if whisper_model is None:
+        with model_lock:
+            if whisper_model is None:
+                print("Loading faster-whisper (small.en, int8 on CPU)...", flush=True)
+                whisper_model = WhisperModel(
+                    "small.en",
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=4,
                 )
-                import nemo.collections.asr as nemo_asr
-
-                device = "cuda" if torch.cuda.is_available() else "cpu"
-                model = nemo_asr.models.ASRModel.from_pretrained(
-                    model_name="nvidia/parakeet-tdt-0.6b-v3"
-                )
-                model = model.to(device)
-                model.eval()
-                asr_model = model
-                print(f"Parakeet model loaded on {device}.", flush=True)
-    return asr_model
+                print("faster-whisper model loaded.", flush=True)
+    return whisper_model
 
 
 @asynccontextmanager
@@ -73,7 +67,7 @@ async def lifespan(app: FastAPI):
     print("Preloading models at startup...", flush=True)
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, get_spacy_model)
-    await loop.run_in_executor(None, get_asr_model)
+    await loop.run_in_executor(None, get_whisper_model)
     print("All models ready in memory!", flush=True)
     yield
 
@@ -129,16 +123,15 @@ def transcribe_pcm16(pcm_bytes: bytes) -> str:
         return ""
 
     try:
-        model = get_asr_model()
-        with torch.no_grad():
-            outputs = model.transcribe([wav_path], batch_size=1)
-
-        raw_text = ""
-        if outputs and len(outputs) > 0:
-            item = outputs[0]
-            raw_text = item.text if hasattr(item, "text") else str(item)
-
-        raw_text = raw_text.strip()
+        model = get_whisper_model()
+        segments, _ = model.transcribe(
+            wav_path,
+            language="en",
+            beam_size=1,          # Fastest decoding on CPU
+            vad_filter=True,      # Built-in silence removal
+            condition_on_previous_text=False,
+        )
+        raw_text = " ".join(seg.text.strip() for seg in segments).strip()
         if not raw_text:
             return ""
 
@@ -153,7 +146,6 @@ def transcribe_pcm16(pcm_bytes: bytes) -> str:
 
 
 async def safe_send_json(websocket: WebSocket, send_lock: asyncio.Lock, payload: dict) -> bool:
-    """Task-safe WebSocket send that never raises on an already-closed socket."""
     async with send_lock:
         if websocket.client_state != WebSocketState.CONNECTED:
             return False
@@ -177,7 +169,7 @@ async def keep_alive(websocket: WebSocket, send_lock: asyncio.Lock):
 
 @app.get("/")
 async def root():
-    return {"status": "ok", "service": "STT Backend Live"}
+    return {"status": "ok", "service": "STT Backend Live (faster-whisper)"}
 
 
 @app.get("/health")
