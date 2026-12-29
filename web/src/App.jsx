@@ -81,192 +81,32 @@ export default function App() {
     setShowSetup(false);
   };
 
-  // Download PDF Report from FastAPI Backend
+  // Download AI-Generated PDF Report from Real Live Transcript
   const handleDownloadReport = async () => {
+    if (transcript.length === 0) {
+      alert("No transcript recorded yet. Please capture some audio first.");
+      return;
+    }
+
     setIsGeneratingPdf(true);
     try {
-      const reportHotelName = hotelInfo.name || "Aloft Beachwood";
-      const payload = {
-        hotel_name: reportHotelName,
-        window_label: "Aug 26, 2026 11:01 PM - Aug 27, 2026 11:00 PM",
-        report_date: new Date().toLocaleDateString("en-US", {
-          weekday: "long",
-          month: "short",
-          day: "numeric",
-          year: "numeric",
-        }),
-        terminals: ["FRONTDESK1", "Desk Terminal (Unassigned)"],
-        kpis: {
-          checkin_score: 35.5,
-          checkin_count: 37,
-          checkout_score: 55.2,
-          checkout_count: 27,
-          soft_skills_avg: 2.75,
-          soft_skills_peak_label: "Morning peak: 3.25",
-          ops_issues_count: 11,
-          ops_delta_label: "-61% vs Wed",
-          ops_top_category: "7 Maintenance",
-          review_requests: 1,
-          upsell_attempts: 0,
-          sales_leads: 0,
-        },
-        strengths: [
-          "Card & Credit Verification: Consistently strong across shifts (4.50/5).",
-          "Morning Warmth (4.0/5): Natural, welcoming guest interactions.",
-          "Ops Issues Dropped: Decreased sharply from 28 (Wed) to 11 (Thu).",
-        ],
-        actions: [
-          "Zero Upsells & Low Review Requests: Add 1 closing prompt per shift.",
-          "Evening ID Check Gap (0.83/5): Reinforce ID verification SOP.",
-          "Reduce Internal Side Chatter during Night Audit & Evening shifts.",
-        ],
-        trends_checkin: {
-          labels: ["Fri", "Sat", "Sun", "Mon", "Tue", "Wed", "Thu"],
-          values: [32.1, 34.8, 30.5, 36.0, 31.2, 33.8, 35.5],
-        },
-        trends_checkout: {
-          labels: ["Fri", "Sat", "Sun", "Mon", "Tue", "Wed", "Thu"],
-          values: [58.4, 53.2, 56.7, 66.6, 60.0, 63.1, 55.2],
-        },
-        trends_soft_skills: {
-          labels: ["Fri", "Sat", "Sun", "Mon", "Tue", "Wed", "Thu"],
-          values: [2.54, 3.11, 2.73, 3.1, 2.95, 2.57, 2.75],
-        },
-        trends_ops: {
-          labels: ["Fri", "Sat", "Sun", "Mon", "Tue", "Wed", "Thu"],
-          values: [31, 32, 33, 18, 26, 28, 11],
-        },
-        checkin_scores: [
-          {
-            shift: "Night Audit",
-            count: 6,
-            welcome: 2.33,
-            id_check: 1.67,
-            credit: 4.17,
-            loyalty: 0.0,
-            name_use: 2.67,
-            amenities: 0.0,
-            closing: 3.5,
-            sales_lead: 0.0,
-            upsell: 0.0,
-            review: 0.0,
-            score_pct: 31.7,
-          },
-          {
-            shift: "Morning",
-            count: 5,
-            welcome: 0.75,
-            id_check: 5.0,
-            credit: 5.0,
-            loyalty: 1.25,
-            name_use: 1.5,
-            amenities: 3.0,
-            closing: 4.0,
-            sales_lead: 0.0,
-            upsell: 0.0,
-            review: 0.0,
-            score_pct: 45.4,
-          },
-          {
-            shift: "Evening",
-            count: 26,
-            welcome: 2.5,
-            id_check: 0.83,
-            credit: 4.17,
-            loyalty: 1.33,
-            name_use: 2.0,
-            amenities: 2.5,
-            closing: 1.33,
-            sales_lead: 0.67,
-            upsell: 0.0,
-            review: 0.0,
-            score_pct: 34.4,
-          },
-        ],
-        checkin_overall: {
-          shift: "Overall",
-          count: 37,
-          welcome: 1.8,
-          id_check: 2.5,
-          credit: 4.5,
-          loyalty: 1.3,
-          name_use: 1.8,
-          amenities: 2.7,
-          closing: 2.4,
-          sales_lead: 0.4,
-          upsell: 0.0,
-          review: 0.0,
-          score_pct: 35.5,
-        },
-        checkout_scores: [
-          {
-            shift: "Night Audit",
-            count: 10,
-            greeting: 4.0,
-            problem_resolution: 0.8,
-            review_request: 0.0,
-            closing: 4.3,
-            total_score: 12.8,
-            score_pct: 64.0,
-          },
-          {
-            shift: "Morning",
-            count: 15,
-            greeting: 3.0,
-            problem_resolution: 0.9,
-            review_request: 0.0,
-            closing: 3.3,
-            total_score: 11.2,
-            score_pct: 56.0,
-          },
-          {
-            shift: "Evening",
-            count: 2,
-            greeting: 0.0,
-            problem_resolution: 4.0,
-            review_request: 0.0,
-            closing: 2.0,
-            total_score: 8.5,
-            score_pct: 42.5,
-          },
-        ],
-        checkout_overall: {
-          shift: "Overall",
-          count: 27,
-          greeting: 3.3,
-          problem_resolution: 0.9,
-          review_request: 0.0,
-          closing: 3.6,
-          total_score: 11.7,
-          score_pct: 55.2,
-        },
-        ops_issues: [
-          { category: "Maintenance", priority: "High", summary: "Guest unable to access Room 430" },
-          { category: "Maintenance", priority: "High", summary: "PMS system freezing during transactions" },
-          { category: "Admin", priority: "High", summary: "Non-refundable prepaid reservation dispute" },
-        ],
-        soft_skills: [
-          {
-            device: "FRONTDESK1",
-            shift: "Morning",
-            overall_score: 3.25,
-            metrics: [
-              { name: "Empathy", score: 3.5, strengths: "Warmly acknowledged guests.", gaps: "Tone shifted during peak stress." },
-              { name: "Warmth", score: 4.0, strengths: "Personalized greetings.", gaps: "Occasional informal side chatter." },
-            ],
-          },
-        ],
-        checkin_logs: [],
-      };
-
-      const response = await fetch(`${API_BASE_URL}/api/report/pdf`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      const reportHotelName = hotelInfo.name || "Hotel Front Desk";
+      const response = await fetch(
+        `${API_BASE_URL}/api/report/generate-from-transcript`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            hotel_name: reportHotelName,
+            transcript: transcript.map((item) => item.text),
+            terminals: ["FRONTDESK1"],
+          }),
+        }
+      );
 
       if (!response.ok) {
-        throw new Error(`Server returned ${response.status}`);
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || `Server returned ${response.status}`);
       }
 
       const blob = await response.blob();
@@ -280,7 +120,7 @@ export default function App() {
       window.URL.revokeObjectURL(url);
     } catch (err) {
       console.error("Report download error:", err);
-      alert("Could not generate PDF report. Please check that the backend is running.");
+      alert(`Could not generate AI report: ${err.message}`);
     } finally {
       setIsGeneratingPdf(false);
     }

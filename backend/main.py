@@ -3,13 +3,16 @@ import json
 import logging
 import os
 import re
+from datetime import datetime
 from typing import List, Optional
 
 import numpy as np
 import spacy
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from google import genai
+from google.genai import types
 from pydantic import BaseModel
 
 from report_generator import generate_report_pdf, render_report_html
@@ -287,6 +290,66 @@ class ReportPayload(BaseModel):
     checkin_logs: Optional[List[CheckinLogRow]] = []
 
 
+class TranscriptReportRequest(BaseModel):
+    hotel_name: str
+    transcript: List[str]
+    terminals: Optional[List[str]] = ["FRONTDESK1"]
+
+
+@app.post("/api/report/generate-from-transcript")
+async def generate_report_from_transcript(req: TranscriptReportRequest):
+    """Analyzes live transcript using Gemini and returns a dynamic 4-page PDF."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        return JSONResponse(status_code=500, content={"error": "GEMINI_API_KEY not set on server."})
+
+    if not req.transcript:
+        return JSONResponse(status_code=400, content={"error": "Transcript is empty."})
+
+    joined_transcript = "\n".join(f"- {line}" for line in req.transcript)
+    today_str = datetime.now().strftime("%A, %b %d, %Y")
+
+    prompt = f"""
+You are a Hotel Front Desk Operations & Coaching Analyst.
+Analyze the following live front desk transcript for "{req.hotel_name}" and produce a realistic Daily Operations & Coaching Report.
+
+Rules:
+- Base ALL strengths, coaching actions, operational issues, and soft skills strictly on the transcript below.
+- If a metric (like upsell or review request) wasn't mentioned, score it realistically low (0).
+- Use "{today_str}" for report_date and "{req.hotel_name}" for hotel_name.
+- Provide 7-day trend arrays with 7 labels (Fri-Thu) and realistic values ending with today's calculated score.
+- Output strictly valid JSON matching the requested schema.
+
+Transcript:
+{joined_transcript}
+"""
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ReportPayload,
+                temperature=0.2,
+            ),
+        )
+        report_data = json.loads(response.text)
+        pdf_bytes = await generate_report_pdf(report_data)
+
+        safe_hotel = re.sub(r"[^a-z0-9_]+", "_", req.hotel_name.lower()).strip("_") or "hotel"
+        filename = f"{safe_hotel}_daily_report.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except Exception as e:
+        logger.exception("AI report generation failed: %s", e)
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
 @app.post("/api/report/preview", response_class=HTMLResponse)
 async def preview_report(payload: ReportPayload):
     """Returns rendered HTML report for browser preview."""
@@ -297,14 +360,18 @@ async def preview_report(payload: ReportPayload):
 @app.post("/api/report/pdf")
 async def download_report_pdf(payload: ReportPayload):
     """Generates and returns downloadable PDF report."""
-    pdf_bytes = await generate_report_pdf(payload.model_dump())
-    safe_hotel = re.sub(r"[^a-z0-9_]+", "_", payload.hotel_name.lower()).strip("_")
-    filename = f"{safe_hotel}_daily_report.pdf"
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    try:
+        pdf_bytes = await generate_report_pdf(payload.model_dump())
+        safe_hotel = re.sub(r"[^a-z0-9_]+", "_", payload.hotel_name.lower()).strip("_")
+        filename = f"{safe_hotel}_daily_report.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except Exception as e:
+        logger.exception("PDF generation failed: %s", e)
+        return JSONResponse(status_code=500, content={"error": str(e)})
 
 
 if __name__ == "__main__":
