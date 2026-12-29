@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
+import { Network } from "@capacitor/network";
 
 const WS_URL = "wss://stt-project-production-3a32140c.up.railway.app/ws";
 const PROMPTS = [
@@ -42,7 +43,7 @@ export default function App() {
   const [wsState, setWsState] = useState("connecting"); // 'connected' | 'reconnecting' | 'disconnected'
   const [networkState, setNetworkState] = useState({
     online: navigator.onLine,
-    label: navigator.onLine ? "Wi-Fi" : "No Network",
+    label: navigator.onLine ? "Checking..." : "No Network",
   });
 
   // Prompt Rotation (no timer UI)
@@ -91,46 +92,44 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // 2. Network Monitoring (Wi-Fi vs Mobile Network)
+  // 2. Network Monitoring (Exact Wi-Fi vs Mobile Network via Capacitor)
   useEffect(() => {
-    const updateNetwork = () => {
-      const online = navigator.onLine;
-      if (!online) {
+    let listenerHandle = null;
+
+    const applyStatus = (status) => {
+      if (!status.connected) {
         setNetworkState({ online: false, label: "No Network" });
-        return;
+      } else if (status.connectionType === "wifi") {
+        setNetworkState({ online: true, label: "Wi-Fi" });
+      } else if (status.connectionType === "cellular") {
+        setNetworkState({ online: true, label: "Mobile Network" });
+      } else {
+        setNetworkState({ online: true, label: "Connected" });
       }
-
-      const conn =
-        navigator.connection ||
-        navigator.mozConnection ||
-        navigator.webkitConnection;
-
-      let label = "Wi-Fi";
-      if (conn?.type === "wifi") {
-        label = "Wi-Fi";
-      } else if (conn?.type === "cellular") {
-        label = "Mobile Network";
-      } else if (conn?.type === "ethernet") {
-        label = "Ethernet";
-      }
-
-      setNetworkState({ online: true, label });
     };
 
-    updateNetwork();
-    window.addEventListener("online", updateNetwork);
-    window.addEventListener("offline", updateNetwork);
+    const initNetwork = async () => {
+      try {
+        const status = await Network.getStatus();
+        applyStatus(status);
+        listenerHandle = await Network.addListener(
+          "networkStatusChange",
+          applyStatus
+        );
+      } catch {
+        setNetworkState({
+          online: navigator.onLine,
+          label: navigator.onLine ? "Connected" : "No Network",
+        });
+      }
+    };
 
-    const conn =
-      navigator.connection ||
-      navigator.mozConnection ||
-      navigator.webkitConnection;
-    conn?.addEventListener?.("change", updateNetwork);
+    initNetwork();
 
     return () => {
-      window.removeEventListener("online", updateNetwork);
-      window.removeEventListener("offline", updateNetwork);
-      conn?.removeEventListener?.("change", updateNetwork);
+      if (listenerHandle) {
+        listenerHandle.remove();
+      }
     };
   }, []);
 
@@ -425,7 +424,6 @@ export default function App() {
 
       {/* 2. Suggested Prompt (timer removed) */}
       <div style={styles.promptCard}>
-    
         <div style={styles.promptAction}>Ask the guest:</div>
         <div style={styles.promptText}>
           {PROMPTS.length > 0 ? `"${PROMPTS[promptIndex]}"` : "No prompt available"}
