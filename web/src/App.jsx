@@ -425,7 +425,7 @@ export default function App() {
 
       {/* 2. Suggested Prompt (timer removed) */}
       <div style={styles.promptCard}>
-        <div style={styles.promptLabel}>SUGGESTED PROMPT</div>
+    
         <div style={styles.promptAction}>Ask the guest:</div>
         <div style={styles.promptText}>
           {PROMPTS.length > 0 ? `"${PROMPTS[promptIndex]}"` : "No prompt available"}
