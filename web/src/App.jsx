@@ -5,7 +5,7 @@ import { Share } from "@capacitor/share";
 import { Network } from "@capacitor/network";
 
 const WS_URL = "wss://stt-project-production-3a32140c.up.railway.app/ws";
-const API_BASE_URL = "https://stt-project-production-3a32140c.up.railway.app"; // Use "http://127.0.0.1:8080" for local backend testing
+const API_BASE_URL = "https://stt-project-production-3a32140c.up.railway.app";
 
 const PROMPTS = [
   "Would you like help with your luggage?",
@@ -20,7 +20,6 @@ const TARGET_SAMPLE_RATE = 16000;
 const STORAGE_KEY = "suniyo_hotel_info";
 const CONVERSATIONS_KEY = "suniyo_live_conversations";
 
-// Converts UTC ISO timestamp from backend to device's local timezone
 const formatLocalTime = (isoOrTime) => {
   if (!isoOrTime) return "";
   const d = new Date(isoOrTime);
@@ -33,7 +32,6 @@ const formatLocalTime = (isoOrTime) => {
 };
 
 export default function App() {
-  // Dynamic Hotel Info (persisted per device via localStorage)
   const [hotelInfo, setHotelInfo] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -52,7 +50,6 @@ export default function App() {
   const [draftName, setDraftName] = useState(hotelInfo.name);
   const [draftLocation, setDraftLocation] = useState(hotelInfo.location);
 
-  // Structured Conversations (auto-saved in localStorage)
   const [conversations, setConversations] = useState(() => {
     try {
       const saved = localStorage.getItem(CONVERSATIONS_KEY);
@@ -62,25 +59,22 @@ export default function App() {
     }
   });
   const [partialText, setPartialText] = useState("");
-  const [listeningState, setListeningState] = useState("idle"); // 'listening' | 'idle' | 'error'
+  const [listeningState, setListeningState] = useState("idle");
   const [isPaused, setIsPaused] = useState(false);
   const [errorReason, setErrorReason] = useState("");
-  const [wsState, setWsState] = useState("connecting"); // 'connected' | 'reconnecting' | 'disconnected'
+  const [wsState, setWsState] = useState("connecting");
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [networkState, setNetworkState] = useState({
     online: navigator.onLine,
     label: navigator.onLine ? "Checking..." : "No Network",
   });
 
-  // Prompt Rotation (no timer UI)
   const [promptIndex, setPromptIndex] = useState(0);
 
-  // Battery Overlay (< 50%)
   const [batteryLevel, setBatteryLevel] = useState(100);
   const [isCharging, setIsCharging] = useState(false);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
 
-  // Refs for audio & socket lifecycle
   const wsRef = useRef(null);
   const audioCtxRef = useRef(null);
   const streamRef = useRef(null);
@@ -92,7 +86,6 @@ export default function App() {
   const isPausedRef = useRef(false);
   const transcriptEndRef = useRef(null);
 
-  // Persist conversations automatically
   useEffect(() => {
     try {
       localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(conversations));
@@ -126,7 +119,6 @@ export default function App() {
     setShowSetup(false);
   };
 
-  // Helper: convert Blob to Base64 for Capacitor Filesystem
   const blobToBase64 = (blob) =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -138,7 +130,6 @@ export default function App() {
       reader.readAsDataURL(blob);
     });
 
-  // Download AI-Generated PDF Report from Structured Conversations
   const handleDownloadReport = async (e) => {
     if (e) e.stopPropagation();
     if (totalMessagesCount === 0) {
@@ -164,9 +155,7 @@ export default function App() {
         );
         conv.messages.forEach((m) => {
           formattedLines.push(
-            `[${m.offset || formatLocalTime(m.timestamp)}] ${
-              m.speaker || "Rep"
-            }: ${m.text}`
+            `[${m.offset || formatLocalTime(m.timestamp)}] ${m.text}`
           );
         });
       });
@@ -223,12 +212,10 @@ export default function App() {
     }
   };
 
-  // Auto-scroll to newest transcript
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [conversations, partialText]);
 
-  // 1. Prompt Rotation (silent background rotation, no countdown UI)
   useEffect(() => {
     if (PROMPTS.length === 0) return;
     const timer = setInterval(() => {
@@ -237,7 +224,6 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // 2. Network Monitoring (Exact Wi-Fi vs Mobile Network via Capacitor)
   useEffect(() => {
     let listenerHandle = null;
 
@@ -278,7 +264,6 @@ export default function App() {
     };
   }, []);
 
-  // 3. Battery Monitoring (< 50% triggers red overlay; 50% does NOT)
   useEffect(() => {
     let batteryObj = null;
 
@@ -316,7 +301,6 @@ export default function App() {
     };
   }, [batteryLevel, isCharging]);
 
-  // Helper: downsample Float32 audio to 16kHz Int16 PCM
   const downsampleToInt16 = (buffer, inputSampleRate) => {
     if (inputSampleRate === TARGET_SAMPLE_RATE) {
       const result = new Int16Array(buffer.length);
@@ -347,7 +331,6 @@ export default function App() {
     return result;
   };
 
-  // Stop audio capture cleanly
   const stopAudio = useCallback(() => {
     if (processorRef.current) {
       processorRef.current.disconnect();
@@ -364,7 +347,6 @@ export default function App() {
     }
   }, []);
 
-  // Connect WebSocket with keepalive heartbeat & fast reconnect (0.5s - 1.5s)
   const connectWebSocket = useCallback(() => {
     if (isUnmountingRef.current || isPausedRef.current) return;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
@@ -393,7 +375,6 @@ export default function App() {
         const data = JSON.parse(event.data);
         if (data.type === "pong" || data.type === "ping") return;
 
-        // 1. Automatic Conversation Boundary Events
         if (data.type === "conversation_boundary") {
           if (data.action === "start") {
             setConversations((prev) => {
@@ -425,13 +406,11 @@ export default function App() {
           return;
         }
 
-        // 2. Transcript Events with speaker + UTC timestamp + offset
         if (data.text) {
           if (data.is_final !== false) {
             const convId = data.conversation_id || "conv_001";
             const newMsg = {
               id: Date.now() + Math.random(),
-              speaker: data.speaker || "Rep",
               text: data.text,
               timestamp: data.timestamp || "",
               offset: data.offset || "00:00",
@@ -466,7 +445,6 @@ export default function App() {
         if (typeof event.data === "string" && event.data.trim()) {
           const fallbackMsg = {
             id: Date.now() + Math.random(),
-            speaker: "Rep",
             text: event.data.trim(),
             timestamp: "",
             offset: "",
@@ -511,7 +489,6 @@ export default function App() {
     };
   }, []);
 
-  // Start Mic Capture
   const startListening = useCallback(async () => {
     try {
       reconnectAttemptsRef.current = 0;
@@ -555,7 +532,6 @@ export default function App() {
     }
   }, [connectWebSocket]);
 
-  // Manual Pause / Resume toggle
   const toggleListening = () => {
     if (isPausedRef.current) {
       isPausedRef.current = false;
@@ -579,7 +555,6 @@ export default function App() {
     }
   };
 
-  // Auto-start on launch
   useEffect(() => {
     isUnmountingRef.current = false;
     startListening();
@@ -595,7 +570,6 @@ export default function App() {
     };
   }, [startListening, stopAudio]);
 
-  // Derived Status Labels
   const showBatteryOverlay = batteryLevel < 50 && !batteryDismissed;
 
   const deviceStatus = (() => {
@@ -625,7 +599,7 @@ export default function App() {
 
   return (
     <div style={styles.screen}>
-      {/* 1. Top Header: Hotel Identity (tap to edit) + PDF Report Button */}
+      {/* 1. Top Header */}
       <div
         style={styles.headerCard}
         onClick={() => {
@@ -656,7 +630,7 @@ export default function App() {
         </button>
       </div>
 
-      {/* 2. Suggested Prompt (compact size) */}
+      {/* 2. Suggested Prompt */}
       <div style={styles.promptCard}>
         <div style={styles.promptAction}>Ask the guest:</div>
         <div style={styles.promptText}>
@@ -664,7 +638,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* 3. Live Transcript (Grouped by Conversation with Rep/Guest & Local Timestamps) */}
+      {/* 3. Live Transcript (Grouped by Conversation, Timestamps Only) */}
       <div style={styles.transcriptCard}>
         <div style={styles.transcriptHeader}>
           <span style={styles.transcriptTitle}>LIVE TRANSCRIPT</span>
@@ -729,7 +703,6 @@ export default function App() {
 
           {conversations.map((conv) => (
             <div key={conv.id} style={styles.convBlock}>
-              {/* Conversation Start Divider */}
               <div style={styles.convDividerStart}>
                 {conv.id.toUpperCase()}
                 {conv.startTime
@@ -737,52 +710,23 @@ export default function App() {
                   : ""}
               </div>
 
-              {/* Messages */}
-              {conv.messages.map((msg) => {
-                const isRep = msg.speaker === "Rep";
-                return (
-                  <div
-                    key={msg.id}
-                    style={{
-                      ...styles.messageRow,
-                      alignItems: isRep ? "flex-end" : "flex-start",
-                    }}
-                  >
-                    <div style={styles.messageMeta}>
-                      <span
-                        style={{
-                          fontWeight: 700,
-                          color: isRep ? "#1d4ed8" : "#374151",
-                        }}
-                      >
-                        {msg.speaker || "Rep"}
-                      </span>
-                      {msg.timestamp ? ` • ${formatLocalTime(msg.timestamp)}` : ""}
-                      {msg.offset ? ` (${msg.offset})` : ""}
-                    </div>
-                    <div
-                      style={{
-                        ...styles.messageBubble,
-                        backgroundColor: isRep ? "#dbeafe" : "#f3f4f6",
-                        color: "#111827",
-                        borderBottomRightRadius: isRep ? "4px" : "12px",
-                        borderBottomLeftRadius: isRep ? "12px" : "4px",
-                      }}
-                    >
-                      {msg.text}
-                    </div>
+              {conv.messages.map((msg) => (
+                <div key={msg.id} style={styles.messageRow}>
+                  <div style={styles.messageMeta}>
+                    {msg.timestamp ? formatLocalTime(msg.timestamp) : ""}
+                    {msg.offset ? ` (${msg.offset})` : ""}
                   </div>
-                );
-              })}
+                  <div style={styles.messageBubble}>{msg.text}</div>
+                </div>
+              ))}
 
-              {/* Conversation End Divider + Audio Player */}
               {conv.endTime && (
                 <div style={styles.convDividerEnd}>
                   <div>Ended {formatLocalTime(conv.endTime)}</div>
                   {conv.audioUrl && (
                     <audio
                       controls
-                      preload="none"
+                      preload="metadata"
                       src={`${API_BASE_URL}${conv.audioUrl}`}
                       style={styles.audioPlayer}
                     />
@@ -1066,6 +1010,7 @@ const styles = {
   messageRow: {
     display: "flex",
     flexDirection: "column",
+    alignItems: "flex-start",
     gap: "2px",
   },
   messageMeta: {
@@ -1077,8 +1022,10 @@ const styles = {
     fontSize: "14px",
     lineHeight: 1.4,
     padding: "8px 11px",
-    borderRadius: "12px",
-    maxWidth: "85%",
+    borderRadius: "10px",
+    backgroundColor: "#f3f4f6",
+    color: "#111827",
+    maxWidth: "95%",
     wordWrap: "break-word",
   },
   partialLine: {

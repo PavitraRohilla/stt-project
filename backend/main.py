@@ -90,7 +90,6 @@ app.add_middleware(
 SAMPLE_RATE = 16000
 ONNX_MODEL_NAME = os.environ.get("ONNX_ASR_MODEL", "nemo-parakeet-tdt-0.6b-v2")
 
-# Smart sentence-boundary buffering (avoids cutting sentences mid-way)
 SPEECH_RMS_THRESHOLD = float(os.environ.get("SPEECH_RMS_THRESHOLD", "0.012"))
 END_OF_UTTERANCE_SILENCE_SEC = float(os.environ.get("EOU_SILENCE_SEC", "0.85"))
 MIN_SPEECH_DURATION_SEC = float(os.environ.get("MIN_SPEECH_SEC", "0.6"))
@@ -138,7 +137,6 @@ def mask_pii(text: str) -> str:
     masked = EMAIL_REGEX.sub("[REDACTED_EMAIL]", masked)
     masked = PHONE_REGEX.sub("[REDACTED_PHONE]", masked)
 
-    # Only redact PERSON names so words like "breakfast", "room", "Wi-Fi", etc. stay intact
     doc = get_spacy_nlp()(masked)
     spans = []
     for ent in doc.ents:
@@ -152,44 +150,8 @@ def mask_pii(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Improved Speaker Tagging (Rep vs Guest) & Auto Conversation Segmentation
+# Auto Conversation Segmentation (No speaker labels)
 # ---------------------------------------------------------------------------
-REP_KEYWORDS = re.compile(
-    r"\b("
-    r"thank you for calling|how may i help|how can i help|front desk|"
-    r"may i have your name|may i see your|do you have a credit card|"
-    r"fill out this registration|registration form|your room number is|"
-    r"room number is|check.?in time is|breakfast is served|is included|"
-    r"is that agreeable|here is your key|enjoy your stay|have a great day|"
-    r"welcome to|sure,? your|certainly|hold on a moment|let me check"
-    r")\b",
-    re.I,
-)
-
-GUEST_KEYWORDS = re.compile(
-    r"\b("
-    r"i want to book|i need a room|i have a reservation|my name is|"
-    r"it'?s master|mastercard|visa|amex|yes,? of course|yes,? thank you|"
-    r"how much|what is the price|do you have any rooms|can i get|"
-    r"check.?in please|my room|where is the|what time is breakfast"
-    r")\b",
-    re.I,
-)
-
-
-def guess_speaker(text: str, last_speaker: str) -> str:
-    rep_match = bool(REP_KEYWORDS.search(text))
-    guest_match = bool(GUEST_KEYWORDS.search(text))
-
-    if rep_match and not guest_match:
-        return "Rep"
-    if guest_match and not rep_match:
-        return "Guest"
-
-    # Do NOT randomly flip on silence gap — keep previous speaker when ambiguous
-    return last_speaker or "Rep"
-
-
 class ConversationManager:
     def __init__(
         self,
@@ -208,7 +170,6 @@ class ConversationManager:
         self.audio_buffer = bytearray()
         self.start_time: Optional[float] = None
         self.last_speech_time: Optional[float] = None
-        self.last_speaker: str = "Rep"
         self.active: bool = False
 
     def _format_offset(self) -> str:
@@ -226,7 +187,6 @@ class ConversationManager:
         self.audio_buffer = bytearray()
         self.start_time = time.time()
         self.last_speech_time = time.time()
-        self.last_speaker = "Rep"
         self.active = True
         return {
             "type": "conversation_boundary",
@@ -252,25 +212,20 @@ class ConversationManager:
         now = time.time()
         pause_sec = (now - self.last_speech_time) if self.last_speech_time else 0.0
 
-        # Auto-end previous conversation if silence timeout passed
         if self.active and pause_sec >= self.silence_timeout:
             end_evt = self.end_current()
             if end_evt:
                 events.append(end_evt)
 
-        # Auto-start new conversation if none active
         if not self.active:
             events.append(self.start_new())
             self.audio_buffer.extend(raw_pcm_for_chunk)
 
-        speaker = guess_speaker(masked_text, self.last_speaker)
-        self.last_speaker = speaker
         self.last_speech_time = now
 
         events.append({
             "type": "transcript",
             "conversation_id": self.current_conv_id,
-            "speaker": speaker,
             "text": masked_text,
             "timestamp": now_utc_iso(),
             "offset": self._format_offset(),
@@ -345,7 +300,6 @@ async def websocket_transcribe(websocket: WebSocket):
     raw_chunk_bytes = bytearray()
     conv_mgr = ConversationManager()
 
-    # Smart VAD state
     in_speech = False
     silence_duration = 0.0
     speech_duration = 0.0
@@ -357,7 +311,6 @@ async def websocket_transcribe(websocket: WebSocket):
             if message.get("type") == "websocket.disconnect":
                 break
 
-            # Handle ping / control messages
             if "text" in message and message["text"] is not None:
                 try:
                     data = json.loads(message["text"])
@@ -385,7 +338,6 @@ async def websocket_transcribe(websocket: WebSocket):
                 except json.JSONDecodeError:
                     continue
 
-            # Handle binary PCM16 audio chunks with sentence-level silence detection
             if "bytes" in message and message["bytes"] is not None:
                 raw_bytes = message["bytes"]
                 conv_mgr.add_pcm_bytes(raw_bytes)
@@ -407,7 +359,6 @@ async def websocket_transcribe(websocket: WebSocket):
                         audio_buffer = np.concatenate((audio_buffer, float_chunk))
                         raw_chunk_bytes.extend(raw_bytes)
                     else:
-                        # Idle silence — check if active conversation timed out
                         timeout_evt = conv_mgr.check_timeout()
                         if timeout_evt:
                             await websocket.send_json(timeout_evt)
@@ -435,7 +386,6 @@ async def websocket_transcribe(websocket: WebSocket):
                             for evt in conv_mgr.build_transcript_events(masked, chunk_pcm_copy):
                                 await websocket.send_json(evt)
                     else:
-                        # Too short (noise click) — discard
                         audio_buffer = np.array([], dtype=np.float32)
                         raw_chunk_bytes = bytearray()
                         in_speech = False
@@ -487,7 +437,7 @@ class TrendSeries(BaseModel):
 
 class OpsIssue(BaseModel):
     category: str
-    priority: str  # "High" | "Medium" | "Low"
+    priority: str
     summary: str
 
 
@@ -634,14 +584,12 @@ Transcript:
 
 @app.post("/api/report/preview", response_class=HTMLResponse)
 async def preview_report(payload: ReportPayload):
-    """Returns rendered HTML report for browser preview."""
     html = render_report_html(payload.model_dump())
     return HTMLResponse(content=html)
 
 
 @app.post("/api/report/pdf")
 async def download_report_pdf(payload: ReportPayload):
-    """Generates and returns downloadable PDF report."""
     try:
         pdf_bytes = await generate_report_pdf(payload.model_dump())
         safe_hotel = re.sub(r"[^a-z0-9_]+", "_", payload.hotel_name.lower()).strip("_")
