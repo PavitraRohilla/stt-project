@@ -20,6 +20,18 @@ const TARGET_SAMPLE_RATE = 16000;
 const STORAGE_KEY = "suniyo_hotel_info";
 const CONVERSATIONS_KEY = "suniyo_live_conversations";
 
+// Converts UTC ISO timestamp from backend to device's local timezone
+const formatLocalTime = (isoOrTime) => {
+  if (!isoOrTime) return "";
+  const d = new Date(isoOrTime);
+  if (isNaN(d.getTime())) return isoOrTime;
+  return d.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+};
+
 export default function App() {
   // Dynamic Hotel Info (persisted per device via localStorage)
   const [hotelInfo, setHotelInfo] = useState(() => {
@@ -119,7 +131,7 @@ export default function App() {
     new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onloadend = () => {
-        const result = reader.result; // "data:application/pdf;base64,...."
+        const result = reader.result;
         resolve(result.split(",")[1]);
       };
       reader.onerror = reject;
@@ -144,13 +156,17 @@ export default function App() {
       const formattedLines = [];
       conversations.forEach((conv) => {
         formattedLines.push(
-          `--- ${conv.id.toUpperCase()} (Started: ${conv.startTime}${
-            conv.endTime ? `, Ended: ${conv.endTime}` : ""
+          `--- ${conv.id.toUpperCase()} (Started: ${formatLocalTime(
+            conv.startTime
+          )}${
+            conv.endTime ? `, Ended: ${formatLocalTime(conv.endTime)}` : ""
           }) ---`
         );
         conv.messages.forEach((m) => {
           formattedLines.push(
-            `[${m.offset || m.timestamp}] ${m.speaker || "Rep"}: ${m.text}`
+            `[${m.offset || formatLocalTime(m.timestamp)}] ${
+              m.speaker || "Rep"
+            }: ${m.text}`
           );
         });
       });
@@ -409,7 +425,7 @@ export default function App() {
           return;
         }
 
-        // 2. Transcript Events with speaker + timestamp + offset
+        // 2. Transcript Events with speaker + UTC timestamp + offset
         if (data.text) {
           if (data.is_final !== false) {
             const convId = data.conversation_id || "conv_001";
@@ -447,7 +463,6 @@ export default function App() {
           }
         }
       } catch {
-        // Fallback plain text
         if (typeof event.data === "string" && event.data.trim()) {
           const fallbackMsg = {
             id: Date.now() + Math.random(),
@@ -649,7 +664,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* 3. Live Transcript (Grouped by Conversation with Rep/Guest & Timestamps) */}
+      {/* 3. Live Transcript (Grouped by Conversation with Rep/Guest & Local Timestamps) */}
       <div style={styles.transcriptCard}>
         <div style={styles.transcriptHeader}>
           <span style={styles.transcriptTitle}>LIVE TRANSCRIPT</span>
@@ -717,7 +732,9 @@ export default function App() {
               {/* Conversation Start Divider */}
               <div style={styles.convDividerStart}>
                 {conv.id.toUpperCase()}
-                {conv.startTime ? ` • Started ${conv.startTime}` : ""}
+                {conv.startTime
+                  ? ` • Started ${formatLocalTime(conv.startTime)}`
+                  : ""}
               </div>
 
               {/* Messages */}
@@ -740,7 +757,7 @@ export default function App() {
                       >
                         {msg.speaker || "Rep"}
                       </span>
-                      {msg.timestamp ? ` • ${msg.timestamp}` : ""}
+                      {msg.timestamp ? ` • ${formatLocalTime(msg.timestamp)}` : ""}
                       {msg.offset ? ` (${msg.offset})` : ""}
                     </div>
                     <div
@@ -761,7 +778,7 @@ export default function App() {
               {/* Conversation End Divider + Audio Player */}
               {conv.endTime && (
                 <div style={styles.convDividerEnd}>
-                  <div>Ended {conv.endTime}</div>
+                  <div>Ended {formatLocalTime(conv.endTime)}</div>
                   {conv.audioUrl && (
                     <audio
                       controls

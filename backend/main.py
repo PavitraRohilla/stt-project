@@ -7,7 +7,7 @@ import time
 import uuid
 import wave
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
 
 import numpy as np
@@ -23,6 +23,14 @@ from report_generator import generate_report_pdf, render_report_html
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("hotel-call-stt")
+
+
+# ---------------------------------------------------------------------------
+# UTC ISO Timestamp (No hardcoded timezone — frontend formats to local time)
+# ---------------------------------------------------------------------------
+def now_utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
 
 # ---------------------------------------------------------------------------
 # Audio Recording & Retention Settings (48 hours auto-delete)
@@ -48,7 +56,7 @@ async def cleanup_old_recordings():
                         logger.info("Auto-deleted expired audio: %s", filename)
         except Exception as e:
             logger.exception("Error during audio cleanup: %s", e)
-        await asyncio.sleep(3600)  # Check every hour
+        await asyncio.sleep(3600)
 
 
 @asynccontextmanager
@@ -77,12 +85,16 @@ app.add_middleware(
 )
 
 # ---------------------------------------------------------------------------
-# Lazy Model Loading (onnx-asr + spaCy)
+# Lazy Model Loading (onnx-asr + spaCy) & Smart Silence Chunking
 # ---------------------------------------------------------------------------
 SAMPLE_RATE = 16000
-CHUNK_SECONDS = 4
-CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_SECONDS
 ONNX_MODEL_NAME = os.environ.get("ONNX_ASR_MODEL", "nemo-parakeet-tdt-0.6b-v2")
+
+# Smart sentence-boundary buffering (avoids cutting sentences mid-way)
+SPEECH_RMS_THRESHOLD = float(os.environ.get("SPEECH_RMS_THRESHOLD", "0.012"))
+END_OF_UTTERANCE_SILENCE_SEC = float(os.environ.get("EOU_SILENCE_SEC", "0.85"))
+MIN_SPEECH_DURATION_SEC = float(os.environ.get("MIN_SPEECH_SEC", "0.6"))
+MAX_BUFFER_DURATION_SEC = float(os.environ.get("MAX_BUFFER_SEC", "12.0"))
 
 asr_model = None
 nlp = None
@@ -109,11 +121,13 @@ def get_spacy_nlp():
 
 
 # ---------------------------------------------------------------------------
-# PII Masking Helpers
+# PII Masking Helpers (Strict PII only — no over-redacting hotel terms)
 # ---------------------------------------------------------------------------
 CARD_REGEX = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
-PHONE_REGEX = re.compile(r"\b(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)?\d{3}[-.\s]?\d{4}\b")
+PHONE_REGEX = re.compile(
+    r"\b(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)?\d{3}[-.\s]?\d{4}\b"
+)
 
 
 def mask_pii(text: str) -> str:
@@ -124,11 +138,12 @@ def mask_pii(text: str) -> str:
     masked = EMAIL_REGEX.sub("[REDACTED_EMAIL]", masked)
     masked = PHONE_REGEX.sub("[REDACTED_PHONE]", masked)
 
+    # Only redact PERSON names so words like "breakfast", "room", "Wi-Fi", etc. stay intact
     doc = get_spacy_nlp()(masked)
     spans = []
     for ent in doc.ents:
-        if ent.label_ in {"PERSON", "GPE", "LOC", "FAC"}:
-            spans.append((ent.start_char, ent.end_char, f"[REDACTED_{ent.label_}]"))
+        if ent.label_ == "PERSON":
+            spans.append((ent.start_char, ent.end_char, "[REDACTED_NAME]"))
 
     for start, end, replacement in sorted(spans, key=lambda x: x[0], reverse=True):
         masked = masked[:start] + replacement + masked[end:]
@@ -137,30 +152,52 @@ def mask_pii(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Lightweight Speaker Tagging (Rep vs Guest) & Auto Conversation Segmentation
+# Improved Speaker Tagging (Rep vs Guest) & Auto Conversation Segmentation
 # ---------------------------------------------------------------------------
 REP_KEYWORDS = re.compile(
-    r"\b(thank you for calling|how may i help|how can i help|front desk|reservation|may i have your name|sure|certainly|hold on|have a great day|welcome to|your room number is|check.?in time is)\b",
+    r"\b("
+    r"thank you for calling|how may i help|how can i help|front desk|"
+    r"may i have your name|may i see your|do you have a credit card|"
+    r"fill out this registration|registration form|your room number is|"
+    r"room number is|check.?in time is|breakfast is served|is included|"
+    r"is that agreeable|here is your key|enjoy your stay|have a great day|"
+    r"welcome to|sure,? your|certainly|hold on a moment|let me check"
+    r")\b",
     re.I,
 )
+
 GUEST_KEYWORDS = re.compile(
-    r"\b(i want to book|i need a room|my room|how much|what is the price|my name is|available|booking|i have a reservation|can i get|do you have)\b",
+    r"\b("
+    r"i want to book|i need a room|i have a reservation|my name is|"
+    r"it'?s master|mastercard|visa|amex|yes,? of course|yes,? thank you|"
+    r"how much|what is the price|do you have any rooms|can i get|"
+    r"check.?in please|my room|where is the|what time is breakfast"
+    r")\b",
     re.I,
 )
 
 
-def guess_speaker(text: str, last_speaker: str, pause_sec: float) -> str:
-    if REP_KEYWORDS.search(text):
+def guess_speaker(text: str, last_speaker: str) -> str:
+    rep_match = bool(REP_KEYWORDS.search(text))
+    guest_match = bool(GUEST_KEYWORDS.search(text))
+
+    if rep_match and not guest_match:
         return "Rep"
-    if GUEST_KEYWORDS.search(text):
+    if guest_match and not rep_match:
         return "Guest"
-    if pause_sec >= 1.5 and last_speaker in ("Rep", "Guest"):
-        return "Guest" if last_speaker == "Rep" else "Rep"
+
+    # Do NOT randomly flip on silence gap — keep previous speaker when ambiguous
     return last_speaker or "Rep"
 
 
 class ConversationManager:
-    def __init__(self, sample_rate=SAMPLE_RATE, channels=1, sampwidth=2, silence_timeout=SILENCE_TIMEOUT_SEC):
+    def __init__(
+        self,
+        sample_rate=SAMPLE_RATE,
+        channels=1,
+        sampwidth=2,
+        silence_timeout=SILENCE_TIMEOUT_SEC,
+    ):
         self.sample_rate = sample_rate
         self.channels = channels
         self.sampwidth = sampwidth
@@ -195,7 +232,7 @@ class ConversationManager:
             "type": "conversation_boundary",
             "action": "start",
             "conversation_id": self.current_conv_id,
-            "timestamp": datetime.now().strftime("%I:%M:%S %p"),
+            "timestamp": now_utc_iso(),
         }
 
     def add_pcm_bytes(self, pcm_bytes: bytes):
@@ -208,7 +245,9 @@ class ConversationManager:
                 return self.end_current()
         return None
 
-    def build_transcript_events(self, masked_text: str, raw_pcm_for_chunk: bytes) -> List[dict]:
+    def build_transcript_events(
+        self, masked_text: str, raw_pcm_for_chunk: bytes
+    ) -> List[dict]:
         events: List[dict] = []
         now = time.time()
         pause_sec = (now - self.last_speech_time) if self.last_speech_time else 0.0
@@ -223,9 +262,8 @@ class ConversationManager:
         if not self.active:
             events.append(self.start_new())
             self.audio_buffer.extend(raw_pcm_for_chunk)
-            pause_sec = 0.0
 
-        speaker = guess_speaker(masked_text, self.last_speaker, pause_sec)
+        speaker = guess_speaker(masked_text, self.last_speaker)
         self.last_speaker = speaker
         self.last_speech_time = now
 
@@ -234,7 +272,7 @@ class ConversationManager:
             "conversation_id": self.current_conv_id,
             "speaker": speaker,
             "text": masked_text,
-            "timestamp": datetime.now().strftime("%I:%M:%S %p"),
+            "timestamp": now_utc_iso(),
             "offset": self._format_offset(),
             "is_final": True,
         })
@@ -260,7 +298,7 @@ class ConversationManager:
             "action": "end",
             "conversation_id": self.current_conv_id,
             "audio_url": audio_url,
-            "timestamp": datetime.now().strftime("%I:%M:%S %p"),
+            "timestamp": now_utc_iso(),
         }
         self.active = False
         self.audio_buffer = bytearray()
@@ -307,6 +345,11 @@ async def websocket_transcribe(websocket: WebSocket):
     raw_chunk_bytes = bytearray()
     conv_mgr = ConversationManager()
 
+    # Smart VAD state
+    in_speech = False
+    silence_duration = 0.0
+    speech_duration = 0.0
+
     try:
         while True:
             message = await websocket.receive()
@@ -319,7 +362,6 @@ async def websocket_transcribe(websocket: WebSocket):
                 try:
                     data = json.loads(message["text"])
                     if data.get("type") == "ping":
-                        # Check if active conversation timed out during silence
                         timeout_evt = conv_mgr.check_timeout()
                         if timeout_evt:
                             await websocket.send_json(timeout_evt)
@@ -330,47 +372,81 @@ async def websocket_transcribe(websocket: WebSocket):
                         transcript = await asyncio.to_thread(_transcribe_buffer, audio_buffer)
                         if transcript:
                             masked = mask_pii(transcript)
-                            for evt in conv_mgr.build_transcript_events(masked, bytes(raw_chunk_bytes)):
+                            for evt in conv_mgr.build_transcript_events(
+                                masked, bytes(raw_chunk_bytes)
+                            ):
                                 await websocket.send_json(evt)
                         audio_buffer = np.array([], dtype=np.float32)
                         raw_chunk_bytes = bytearray()
+                        in_speech = False
+                        silence_duration = 0.0
+                        speech_duration = 0.0
                         continue
                 except json.JSONDecodeError:
                     continue
 
-            # Handle binary PCM16 audio chunks
+            # Handle binary PCM16 audio chunks with sentence-level silence detection
             if "bytes" in message and message["bytes"] is not None:
                 raw_bytes = message["bytes"]
                 conv_mgr.add_pcm_bytes(raw_bytes)
-                raw_chunk_bytes.extend(raw_bytes)
 
                 pcm16 = np.frombuffer(raw_bytes, dtype=np.int16)
                 float_chunk = pcm16.astype(np.float32) / 32768.0
-                audio_buffer = np.concatenate((audio_buffer, float_chunk))
+                chunk_dur = len(float_chunk) / SAMPLE_RATE
+                rms = float(np.sqrt(np.mean(float_chunk ** 2))) if len(float_chunk) else 0.0
 
-                if len(audio_buffer) >= CHUNK_SAMPLES:
-                    chunk_to_process = audio_buffer.copy()
-                    chunk_pcm_copy = bytes(raw_chunk_bytes)
-                    audio_buffer = np.array([], dtype=np.float32)
-                    raw_chunk_bytes = bytearray()
-
-                    transcript = await asyncio.to_thread(_transcribe_buffer, chunk_to_process)
-                    if transcript:
-                        masked = mask_pii(transcript)
-                        for evt in conv_mgr.build_transcript_events(masked, chunk_pcm_copy):
-                            await websocket.send_json(evt)
+                if rms >= SPEECH_RMS_THRESHOLD:
+                    in_speech = True
+                    silence_duration = 0.0
+                    speech_duration += chunk_dur
+                    audio_buffer = np.concatenate((audio_buffer, float_chunk))
+                    raw_chunk_bytes.extend(raw_bytes)
+                else:
+                    if in_speech:
+                        silence_duration += chunk_dur
+                        audio_buffer = np.concatenate((audio_buffer, float_chunk))
+                        raw_chunk_bytes.extend(raw_bytes)
                     else:
-                        # No speech in this chunk — check silence timeout
+                        # Idle silence — check if active conversation timed out
                         timeout_evt = conv_mgr.check_timeout()
                         if timeout_evt:
                             await websocket.send_json(timeout_evt)
+
+                total_dur = len(audio_buffer) / SAMPLE_RATE
+                should_flush = (
+                    (in_speech and silence_duration >= END_OF_UTTERANCE_SILENCE_SEC)
+                    or total_dur >= MAX_BUFFER_DURATION_SEC
+                )
+
+                if should_flush:
+                    if speech_duration >= MIN_SPEECH_DURATION_SEC and len(audio_buffer) > 0:
+                        chunk_to_process = audio_buffer.copy()
+                        chunk_pcm_copy = bytes(raw_chunk_bytes)
+
+                        audio_buffer = np.array([], dtype=np.float32)
+                        raw_chunk_bytes = bytearray()
+                        in_speech = False
+                        silence_duration = 0.0
+                        speech_duration = 0.0
+
+                        transcript = await asyncio.to_thread(_transcribe_buffer, chunk_to_process)
+                        if transcript:
+                            masked = mask_pii(transcript)
+                            for evt in conv_mgr.build_transcript_events(masked, chunk_pcm_copy):
+                                await websocket.send_json(evt)
+                    else:
+                        # Too short (noise click) — discard
+                        audio_buffer = np.array([], dtype=np.float32)
+                        raw_chunk_bytes = bytearray()
+                        in_speech = False
+                        silence_duration = 0.0
+                        speech_duration = 0.0
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected.")
     except Exception as e:
         logger.exception("WebSocket error: %s", e)
     finally:
-        # Ensure the final ongoing conversation audio is saved on disconnect
         end_evt = conv_mgr.end_current()
         if end_evt:
             logger.info("Closed conversation on disconnect: %s", end_evt.get("conversation_id"))
@@ -509,7 +585,7 @@ async def generate_report_from_transcript(req: TranscriptReportRequest):
         return JSONResponse(status_code=400, content={"error": "Transcript is empty."})
 
     joined_transcript = "\n".join(f"- {line}" for line in req.transcript)
-    today_str = datetime.now().strftime("%A, %b %d, %Y")
+    today_str = datetime.now(timezone.utc).strftime("%A, %b %d, %Y")
 
     prompt = f"""
 You are a Hotel Front Desk Operations & Coaching Analyst.
