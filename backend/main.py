@@ -11,14 +11,14 @@ from typing import Optional
 
 import numpy as np
 import spacy
-from faster_whisper import WhisperModel
+import onnx_asr
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.websockets import WebSocketState
 
 warnings.filterwarnings("ignore")
 
-whisper_model: Optional[WhisperModel] = None
+asr_model = None
 nlp = None
 model_lock = threading.Lock()
 nlp_lock = threading.Lock()
@@ -57,20 +57,18 @@ def get_spacy_model():
     return nlp
 
 
-def get_whisper_model() -> WhisperModel:
-    global whisper_model
-    if whisper_model is None:
+def get_asr_model():
+    global asr_model
+    if asr_model is None:
         with model_lock:
-            if whisper_model is None:
-                print("Loading faster-whisper (small.en, int8 on CPU)...", flush=True)
-                whisper_model = WhisperModel(
-                    "small.en",
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=4,
+            if asr_model is None:
+                print("Loading onnx-asr (nemo-parakeet-tdt-0.6b-v3, int8 on CPU)...", flush=True)
+                asr_model = onnx_asr.load_model(
+                    "nemo-parakeet-tdt-0.6b-v3",
+                    quantization="int8",
                 )
-                print("faster-whisper model loaded.", flush=True)
-    return whisper_model
+                print("onnx-asr Parakeet model loaded.", flush=True)
+    return asr_model
 
 
 @asynccontextmanager
@@ -78,7 +76,7 @@ async def lifespan(app: FastAPI):
     print("Preloading models at startup...", flush=True)
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, get_spacy_model)
-    await loop.run_in_executor(None, get_whisper_model)
+    await loop.run_in_executor(None, get_asr_model)
     print("All models ready in memory!", flush=True)
     yield
 
@@ -138,15 +136,12 @@ def transcribe_pcm16(pcm_bytes: bytes) -> str:
         return ""
 
     try:
-        model = get_whisper_model()
-        segments, _ = model.transcribe(
-            wav_path,
-            language="en",
-            beam_size=1,          # Fastest decoding on CPU
-            vad_filter=True,      # Built-in silence removal
-            condition_on_previous_text=False,
-        )
-        raw_text = " ".join(seg.text.strip() for seg in segments).strip()
+        model = get_asr_model()
+        raw_text = model.recognize(wav_path)
+        if not raw_text:
+            return ""
+
+        raw_text = raw_text.strip()
         if not raw_text:
             return ""
 
@@ -184,7 +179,7 @@ async def keep_alive(websocket: WebSocket, send_lock: asyncio.Lock):
 
 @app.get("/")
 async def root():
-    return {"status": "ok", "service": "STT Backend Live (faster-whisper)"}
+    return {"status": "ok", "service": "STT Backend Live (onnx-asr Parakeet INT8)"}
 
 
 @app.get("/health")
