@@ -297,7 +297,7 @@ async def preview_report(payload: ReportPayload):
 @app.post("/api/report/pdf")
 async def download_report_pdf(payload: ReportPayload):
     """Generates and returns downloadable PDF report."""
-    pdf_bytes = generate_report_pdf(payload.model_dump())
+    pdf_bytes = await generate_report_pdf(payload.model_dump())
     safe_hotel = re.sub(r"[^a-z0-9_]+", "_", payload.hotel_name.lower()).strip("_")
     filename = f"{safe_hotel}_daily_report.pdf"
     return Response(
