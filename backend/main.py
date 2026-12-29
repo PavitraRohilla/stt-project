@@ -35,6 +35,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 # ---------------------------------------------------------------------------
@@ -328,7 +329,7 @@ Transcript:
     try:
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model="gemini-3.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -338,13 +339,17 @@ Transcript:
         )
         report_data = json.loads(response.text)
         pdf_bytes = await generate_report_pdf(report_data)
+        logger.info("AI PDF generated successfully (%d bytes) for %s", len(pdf_bytes), req.hotel_name)
 
         safe_hotel = re.sub(r"[^a-z0-9_]+", "_", req.hotel_name.lower()).strip("_") or "hotel"
         filename = f"{safe_hotel}_daily_report.pdf"
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(pdf_bytes)),
+            },
         )
     except Exception as e:
         logger.exception("AI report generation failed: %s", e)
@@ -368,7 +373,10 @@ async def download_report_pdf(payload: ReportPayload):
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(pdf_bytes)),
+            },
         )
     except Exception as e:
         logger.exception("PDF generation failed: %s", e)
