@@ -439,8 +439,9 @@
         <div class="chart-card">
           <div class="chart-title">Check-in Score (%)</div>
           <div class="bar-row">
-            {% set max_ci = (trends_checkin.values | max) if trends_checkin.values else 100 %}
-            {% for val in trends_checkin.values %}
+            {% set ci_vals = trends_checkin['values'] %}
+            {% set max_ci = (ci_vals | max) if ci_vals else 100 %}
+            {% for val in ci_vals %}
             <div class="bar-col">
               <span class="bar-val">{{ "%.1f"|format(val) }}</span>
               <div class="bar" style="height: {{ ((val / (max_ci if max_ci > 0 else 1)) * 82) | round | int }}%"></div>
@@ -448,15 +449,16 @@
             {% endfor %}
           </div>
           <div class="bar-labels">
-            {% for lbl in trends_checkin.labels %}<span>{{ lbl }}</span>{% endfor %}
+            {% for lbl in trends_checkin['labels'] %}<span>{{ lbl }}</span>{% endfor %}
           </div>
         </div>
 
         <div class="chart-card">
           <div class="chart-title">Check-out Score (%)</div>
           <div class="bar-row">
-            {% set max_co = (trends_checkout.values | max) if trends_checkout.values else 100 %}
-            {% for val in trends_checkout.values %}
+            {% set co_vals = trends_checkout['values'] %}
+            {% set max_co = (co_vals | max) if co_vals else 100 %}
+            {% for val in co_vals %}
             <div class="bar-col">
               <span class="bar-val">{{ "%.1f"|format(val) }}</span>
               <div class="bar indigo" style="height: {{ ((val / (max_co if max_co > 0 else 1)) * 82) | round | int }}%"></div>
@@ -464,14 +466,14 @@
             {% endfor %}
           </div>
           <div class="bar-labels">
-            {% for lbl in trends_checkout.labels %}<span>{{ lbl }}</span>{% endfor %}
+            {% for lbl in trends_checkout['labels'] %}<span>{{ lbl }}</span>{% endfor %}
           </div>
         </div>
 
         <div class="chart-card">
           <div class="chart-title">Soft Skills Score (out of 5.0)</div>
           <div class="bar-row">
-            {% for val in trends_soft_skills.values %}
+            {% for val in trends_soft_skills['values'] %}
             <div class="bar-col">
               <span class="bar-val">{{ "%.2f"|format(val) }}</span>
               <div class="bar purple" style="height: {{ ((val / 5.0) * 85) | round | int }}%"></div>
@@ -479,15 +481,16 @@
             {% endfor %}
           </div>
           <div class="bar-labels">
-            {% for lbl in trends_soft_skills.labels %}<span>{{ lbl }}</span>{% endfor %}
+            {% for lbl in trends_soft_skills['labels'] %}<span>{{ lbl }}</span>{% endfor %}
           </div>
         </div>
 
         <div class="chart-card">
           <div class="chart-title">Operational Issues Count</div>
           <div class="bar-row">
-            {% set max_ops = (trends_ops.values | max) if trends_ops.values else 1 %}
-            {% for val in trends_ops.values %}
+            {% set ops_vals = trends_ops['values'] %}
+            {% set max_ops = (ops_vals | max) if ops_vals else 1 %}
+            {% for val in ops_vals %}
             <div class="bar-col">
               <span class="bar-val">{{ val | int }}</span>
               <div class="bar orange" style="height: {{ ((val / (max_ops if max_ops > 0 else 1)) * 82) | round | int }}%"></div>
@@ -495,7 +498,7 @@
             {% endfor %}
           </div>
           <div class="bar-labels">
-            {% for lbl in trends_ops.labels %}<span>{{ lbl }}</span>{% endfor %}
+            {% for lbl in trends_ops['labels'] %}<span>{{ lbl }}</span>{% endfor %}
           </div>
         </div>
       </div>
