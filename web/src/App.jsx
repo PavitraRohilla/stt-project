@@ -18,7 +18,7 @@ const PROMPTS = [
 const PROMPT_INTERVAL_SEC = 30;
 const TARGET_SAMPLE_RATE = 16000;
 const STORAGE_KEY = "suniyo_hotel_info";
-const TRANSCRIPT_KEY = "suniyo_live_transcript";
+const CONVERSATIONS_KEY = "suniyo_live_conversations";
 
 export default function App() {
   // Dynamic Hotel Info (persisted per device via localStorage)
@@ -40,10 +40,10 @@ export default function App() {
   const [draftName, setDraftName] = useState(hotelInfo.name);
   const [draftLocation, setDraftLocation] = useState(hotelInfo.location);
 
-  // Live Transcript (auto-saved in localStorage)
-  const [transcript, setTranscript] = useState(() => {
+  // Structured Conversations (auto-saved in localStorage)
+  const [conversations, setConversations] = useState(() => {
     try {
-      const saved = localStorage.getItem(TRANSCRIPT_KEY);
+      const saved = localStorage.getItem(CONVERSATIONS_KEY);
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
@@ -80,20 +80,25 @@ export default function App() {
   const isPausedRef = useRef(false);
   const transcriptEndRef = useRef(null);
 
-  // Persist transcript automatically
+  // Persist conversations automatically
   useEffect(() => {
     try {
-      localStorage.setItem(TRANSCRIPT_KEY, JSON.stringify(transcript));
+      localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(conversations));
     } catch {
       // storage full fallback
     }
-  }, [transcript]);
+  }, [conversations]);
+
+  const totalMessagesCount = conversations.reduce(
+    (sum, conv) => sum + (conv.messages?.length || 0),
+    0
+  );
 
   const handleClearTranscript = () => {
-    if (transcript.length === 0) return;
-    if (window.confirm("Clear saved transcript?")) {
-      setTranscript([]);
-      localStorage.removeItem(TRANSCRIPT_KEY);
+    if (conversations.length === 0) return;
+    if (window.confirm("Clear saved conversations?")) {
+      setConversations([]);
+      localStorage.removeItem(CONVERSATIONS_KEY);
     }
   };
 
@@ -121,10 +126,10 @@ export default function App() {
       reader.readAsDataURL(blob);
     });
 
-  // Download AI-Generated PDF Report from Real Live Transcript
+  // Download AI-Generated PDF Report from Structured Conversations
   const handleDownloadReport = async (e) => {
-    if (e) e.stopPropagation(); // prevent opening hotel setup modal
-    if (transcript.length === 0) {
+    if (e) e.stopPropagation();
+    if (totalMessagesCount === 0) {
       alert("No transcript recorded yet. Please capture some audio first.");
       return;
     }
@@ -136,6 +141,20 @@ export default function App() {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "_")}_daily_report.pdf`;
 
+      const formattedLines = [];
+      conversations.forEach((conv) => {
+        formattedLines.push(
+          `--- ${conv.id.toUpperCase()} (Started: ${conv.startTime}${
+            conv.endTime ? `, Ended: ${conv.endTime}` : ""
+          }) ---`
+        );
+        conv.messages.forEach((m) => {
+          formattedLines.push(
+            `[${m.offset || m.timestamp}] ${m.speaker || "Rep"}: ${m.text}`
+          );
+        });
+      });
+
       const response = await fetch(
         `${API_BASE_URL}/api/report/generate-from-transcript`,
         {
@@ -143,7 +162,7 @@ export default function App() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             hotel_name: reportHotelName,
-            transcript: transcript.map((item) => item.text),
+            transcript: formattedLines,
             terminals: ["FRONTDESK1"],
           }),
         }
@@ -156,7 +175,6 @@ export default function App() {
 
       const blob = await response.blob();
 
-      // Android APK (Capacitor) ke liye native file save + open/share sheet
       if (Capacitor.isNativePlatform()) {
         const base64Data = await blobToBase64(blob);
         const savedFile = await Filesystem.writeFile({
@@ -172,7 +190,6 @@ export default function App() {
           dialogTitle: "Open or Save PDF Report",
         });
       } else {
-        // Web Browser ke liye normal download
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
@@ -193,7 +210,7 @@ export default function App() {
   // Auto-scroll to newest transcript
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [transcript, partialText]);
+  }, [conversations, partialText]);
 
   // 1. Prompt Rotation (silent background rotation, no countdown UI)
   useEffect(() => {
@@ -360,23 +377,103 @@ export default function App() {
         const data = JSON.parse(event.data);
         if (data.type === "pong" || data.type === "ping") return;
 
+        // 1. Automatic Conversation Boundary Events
+        if (data.type === "conversation_boundary") {
+          if (data.action === "start") {
+            setConversations((prev) => {
+              if (prev.some((c) => c.id === data.conversation_id)) return prev;
+              return [
+                ...prev,
+                {
+                  id: data.conversation_id,
+                  startTime: data.timestamp || "",
+                  endTime: null,
+                  audioUrl: null,
+                  messages: [],
+                },
+              ];
+            });
+          } else if (data.action === "end") {
+            setConversations((prev) =>
+              prev.map((conv) =>
+                conv.id === data.conversation_id
+                  ? {
+                      ...conv,
+                      endTime: data.timestamp || "",
+                      audioUrl: data.audio_url || null,
+                    }
+                  : conv
+              )
+            );
+          }
+          return;
+        }
+
+        // 2. Transcript Events with speaker + timestamp + offset
         if (data.text) {
-          if (data.is_final) {
-            setTranscript((prev) => [
-              ...prev,
-              { id: Date.now() + Math.random(), text: data.text },
-            ]);
+          if (data.is_final !== false) {
+            const convId = data.conversation_id || "conv_001";
+            const newMsg = {
+              id: Date.now() + Math.random(),
+              speaker: data.speaker || "Rep",
+              text: data.text,
+              timestamp: data.timestamp || "",
+              offset: data.offset || "00:00",
+            };
+
+            setConversations((prev) => {
+              const exists = prev.some((c) => c.id === convId);
+              if (!exists) {
+                return [
+                  ...prev,
+                  {
+                    id: convId,
+                    startTime: data.timestamp || "",
+                    endTime: null,
+                    audioUrl: null,
+                    messages: [newMsg],
+                  },
+                ];
+              }
+              return prev.map((conv) =>
+                conv.id === convId
+                  ? { ...conv, messages: [...conv.messages, newMsg] }
+                  : conv
+              );
+            });
             setPartialText("");
           } else {
             setPartialText(data.text);
           }
         }
       } catch {
+        // Fallback plain text
         if (typeof event.data === "string" && event.data.trim()) {
-          setTranscript((prev) => [
-            ...prev,
-            { id: Date.now() + Math.random(), text: event.data.trim() },
-          ]);
+          const fallbackMsg = {
+            id: Date.now() + Math.random(),
+            speaker: "Rep",
+            text: event.data.trim(),
+            timestamp: "",
+            offset: "",
+          };
+          setConversations((prev) => {
+            if (prev.length === 0) {
+              return [
+                {
+                  id: "conv_001",
+                  startTime: "",
+                  endTime: null,
+                  audioUrl: null,
+                  messages: [fallbackMsg],
+                },
+              ];
+            }
+            const last = prev[prev.length - 1];
+            return [
+              ...prev.slice(0, -1),
+              { ...last, messages: [...last.messages, fallbackMsg] },
+            ];
+          });
         }
       }
     };
@@ -498,7 +595,7 @@ export default function App() {
       return {
         color: "#6b7280",
         title: "DEVICE PAUSED",
-        sub: "Tap LISTENING to resume",
+        sub: "Tap NOT LISTENING to resume",
       };
     }
     if (wsState === "reconnecting" || wsState === "connecting") {
@@ -552,7 +649,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* 3. Live Transcript */}
+      {/* 3. Live Transcript (Grouped by Conversation with Rep/Guest & Timestamps) */}
       <div style={styles.transcriptCard}>
         <div style={styles.transcriptHeader}>
           <span style={styles.transcriptTitle}>LIVE TRANSCRIPT</span>
@@ -562,10 +659,10 @@ export default function App() {
               onClick={handleClearTranscript}
               style={{
                 ...styles.clearBtn,
-                cursor: transcript.length === 0 ? "not-allowed" : "pointer",
-                opacity: transcript.length === 0 ? 0.5 : 1,
+                cursor: conversations.length === 0 ? "not-allowed" : "pointer",
+                opacity: conversations.length === 0 ? 0.5 : 1,
               }}
-              disabled={transcript.length === 0}
+              disabled={conversations.length === 0}
             >
               Clear
             </button>
@@ -605,7 +702,7 @@ export default function App() {
         </div>
 
         <div style={styles.transcriptBody}>
-          {transcript.length === 0 && !partialText && (
+          {conversations.length === 0 && !partialText && (
             <div style={styles.emptyTranscript}>
               {isPaused
                 ? "Paused — tap NOT LISTENING to resume."
@@ -614,11 +711,70 @@ export default function App() {
                 : "Connecting to server..."}
             </div>
           )}
-          {transcript.map((item) => (
-            <div key={item.id} style={styles.transcriptLine}>
-              {item.text}
+
+          {conversations.map((conv) => (
+            <div key={conv.id} style={styles.convBlock}>
+              {/* Conversation Start Divider */}
+              <div style={styles.convDividerStart}>
+                {conv.id.toUpperCase()}
+                {conv.startTime ? ` • Started ${conv.startTime}` : ""}
+              </div>
+
+              {/* Messages */}
+              {conv.messages.map((msg) => {
+                const isRep = msg.speaker === "Rep";
+                return (
+                  <div
+                    key={msg.id}
+                    style={{
+                      ...styles.messageRow,
+                      alignItems: isRep ? "flex-end" : "flex-start",
+                    }}
+                  >
+                    <div style={styles.messageMeta}>
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          color: isRep ? "#1d4ed8" : "#374151",
+                        }}
+                      >
+                        {msg.speaker || "Rep"}
+                      </span>
+                      {msg.timestamp ? ` • ${msg.timestamp}` : ""}
+                      {msg.offset ? ` (${msg.offset})` : ""}
+                    </div>
+                    <div
+                      style={{
+                        ...styles.messageBubble,
+                        backgroundColor: isRep ? "#dbeafe" : "#f3f4f6",
+                        color: "#111827",
+                        borderBottomRightRadius: isRep ? "4px" : "12px",
+                        borderBottomLeftRadius: isRep ? "12px" : "4px",
+                      }}
+                    >
+                      {msg.text}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Conversation End Divider + Audio Player */}
+              {conv.endTime && (
+                <div style={styles.convDividerEnd}>
+                  <div>Ended {conv.endTime}</div>
+                  {conv.audioUrl && (
+                    <audio
+                      controls
+                      preload="none"
+                      src={`${API_BASE_URL}${conv.audioUrl}`}
+                      style={styles.audioPlayer}
+                    />
+                  )}
+                </div>
+              )}
             </div>
           ))}
+
           {partialText && <div style={styles.partialLine}>{partialText}</div>}
           <div ref={transcriptEndRef} />
         </div>
@@ -855,18 +1011,64 @@ const styles = {
     overflowY: "auto",
     display: "flex",
     flexDirection: "column",
-    gap: "10px",
+    gap: "12px",
+    paddingRight: "2px",
   },
-  transcriptLine: {
-    fontSize: "15px",
-    color: "#111827",
-    lineHeight: 1.45,
+  convBlock: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+    paddingBottom: "8px",
+    borderBottom: "1px dashed #e5e7eb",
+  },
+  convDividerStart: {
+    fontSize: "11px",
+    fontWeight: 700,
+    color: "#6b7280",
+    textAlign: "center",
+    backgroundColor: "#f3f4f6",
+    borderRadius: "6px",
+    padding: "3px 8px",
+    letterSpacing: "0.3px",
+  },
+  convDividerEnd: {
+    fontSize: "11px",
+    color: "#6b7280",
+    textAlign: "center",
+    marginTop: "2px",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: "4px",
+  },
+  audioPlayer: {
+    width: "100%",
+    maxWidth: "300px",
+    height: "32px",
+  },
+  messageRow: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "2px",
+  },
+  messageMeta: {
+    fontSize: "10px",
+    color: "#6b7280",
+    padding: "0 4px",
+  },
+  messageBubble: {
+    fontSize: "14px",
+    lineHeight: 1.4,
+    padding: "8px 11px",
+    borderRadius: "12px",
+    maxWidth: "85%",
+    wordWrap: "break-word",
   },
   partialLine: {
-    fontSize: "15px",
+    fontSize: "14px",
     color: "#4b5563",
     fontStyle: "italic",
-    lineHeight: 1.45,
+    lineHeight: 1.4,
   },
   emptyTranscript: {
     fontSize: "14px",
