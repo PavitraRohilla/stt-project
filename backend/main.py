@@ -7,7 +7,6 @@ from typing import List, Optional
 
 import numpy as np
 import spacy
-from faster_whisper import WhisperModel
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
@@ -22,34 +21,39 @@ app = FastAPI(title="Hotel Call STT & Report API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "https://stt-project.pages.dev",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost",
+        "capacitor://localhost",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # ---------------------------------------------------------------------------
-# Lazy / Startup Model Loading
+# Lazy Model Loading (onnx-asr + spaCy)
 # ---------------------------------------------------------------------------
 SAMPLE_RATE = 16000
 CHUNK_SECONDS = 4
 CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_SECONDS
+ONNX_MODEL_NAME = os.environ.get("ONNX_ASR_MODEL", "nemo-parakeet-tdt-0.6b-v2")
 
-whisper_model: Optional[WhisperModel] = None
+asr_model = None
 nlp = None
 
 
-def get_whisper_model() -> WhisperModel:
-    global whisper_model
-    if whisper_model is None:
-        logger.info("Loading faster-whisper small.en (int8 on CPU)...")
-        whisper_model = WhisperModel(
-            "small.en",
-            device="cpu",
-            compute_type="int8",
-        )
-        logger.info("faster-whisper loaded.")
-    return whisper_model
+def get_asr_model():
+    global asr_model
+    if asr_model is None:
+        import onnx_asr
+
+        logger.info("Loading onnx-asr model: %s ...", ONNX_MODEL_NAME)
+        asr_model = onnx_asr.load_model(ONNX_MODEL_NAME)
+        logger.info("onnx-asr model loaded.")
+    return asr_model
 
 
 def get_spacy_nlp():
@@ -105,8 +109,9 @@ async def health():
 
 
 # ---------------------------------------------------------------------------
-# WebSocket Live Transcription Endpoint
+# WebSocket Live Transcription Endpoint (/ws and /ws/transcribe)
 # ---------------------------------------------------------------------------
+@app.websocket("/ws")
 @app.websocket("/ws/transcribe")
 async def websocket_transcribe(websocket: WebSocket):
     await websocket.accept()
@@ -167,14 +172,13 @@ async def websocket_transcribe(websocket: WebSocket):
 
 
 def _transcribe_buffer(audio: np.ndarray) -> str:
-    model = get_whisper_model()
-    segments, _ = model.transcribe(
-        audio,
-        language="en",
-        beam_size=1,
-        vad_filter=True,
-    )
-    return " ".join(seg.text.strip() for seg in segments if seg.text.strip())
+    model = get_asr_model()
+    result = model.recognize(audio, sample_rate=SAMPLE_RATE)
+    if isinstance(result, str):
+        return result.strip()
+    if hasattr(result, "text"):
+        return str(result.text).strip()
+    return str(result).strip()
 
 
 # ---------------------------------------------------------------------------
