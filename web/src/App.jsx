@@ -1,4 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
+import { Capacitor } from "@capacitor/core";
+import { Filesystem, Directory } from "@capacitor/filesystem";
+import { Share } from "@capacitor/share";
 import { Network } from "@capacitor/network";
 
 const WS_URL = "wss://stt-project-production-3a32140c.up.railway.app/ws";
@@ -15,6 +18,7 @@ const PROMPTS = [
 const PROMPT_INTERVAL_SEC = 30;
 const TARGET_SAMPLE_RATE = 16000;
 const STORAGE_KEY = "suniyo_hotel_info";
+const TRANSCRIPT_KEY = "suniyo_live_transcript";
 
 export default function App() {
   // Dynamic Hotel Info (persisted per device via localStorage)
@@ -36,8 +40,15 @@ export default function App() {
   const [draftName, setDraftName] = useState(hotelInfo.name);
   const [draftLocation, setDraftLocation] = useState(hotelInfo.location);
 
-  // UI & Status States
-  const [transcript, setTranscript] = useState([]);
+  // Live Transcript (auto-saved in localStorage)
+  const [transcript, setTranscript] = useState(() => {
+    try {
+      const saved = localStorage.getItem(TRANSCRIPT_KEY);
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
   const [partialText, setPartialText] = useState("");
   const [listeningState, setListeningState] = useState("idle"); // 'listening' | 'idle' | 'error'
   const [isPaused, setIsPaused] = useState(false);
@@ -69,6 +80,23 @@ export default function App() {
   const isPausedRef = useRef(false);
   const transcriptEndRef = useRef(null);
 
+  // Persist transcript automatically
+  useEffect(() => {
+    try {
+      localStorage.setItem(TRANSCRIPT_KEY, JSON.stringify(transcript));
+    } catch {
+      // storage full fallback
+    }
+  }, [transcript]);
+
+  const handleClearTranscript = () => {
+    if (transcript.length === 0) return;
+    if (window.confirm("Clear saved transcript?")) {
+      setTranscript([]);
+      localStorage.removeItem(TRANSCRIPT_KEY);
+    }
+  };
+
   const saveHotelInfo = (e) => {
     e.preventDefault();
     if (!draftName.trim() || !draftLocation.trim()) return;
@@ -81,8 +109,21 @@ export default function App() {
     setShowSetup(false);
   };
 
+  // Helper: convert Blob to Base64 for Capacitor Filesystem
+  const blobToBase64 = (blob) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = reader.result; // "data:application/pdf;base64,...."
+        resolve(result.split(",")[1]);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+
   // Download AI-Generated PDF Report from Real Live Transcript
-  const handleDownloadReport = async () => {
+  const handleDownloadReport = async (e) => {
+    if (e) e.stopPropagation(); // prevent opening hotel setup modal
     if (transcript.length === 0) {
       alert("No transcript recorded yet. Please capture some audio first.");
       return;
@@ -91,6 +132,10 @@ export default function App() {
     setIsGeneratingPdf(true);
     try {
       const reportHotelName = hotelInfo.name || "Hotel Front Desk";
+      const fileName = `${reportHotelName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")}_daily_report.pdf`;
+
       const response = await fetch(
         `${API_BASE_URL}/api/report/generate-from-transcript`,
         {
@@ -110,14 +155,33 @@ export default function App() {
       }
 
       const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${reportHotelName.toLowerCase().replace(/\s+/g, "_")}_daily_report.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
+
+      // Android APK (Capacitor) ke liye native file save + open/share sheet
+      if (Capacitor.isNativePlatform()) {
+        const base64Data = await blobToBase64(blob);
+        const savedFile = await Filesystem.writeFile({
+          path: fileName,
+          data: base64Data,
+          directory: Directory.Cache,
+        });
+
+        await Share.share({
+          title: `${reportHotelName} Daily Report`,
+          text: "Daily Operations & Coaching Report (PDF)",
+          url: savedFile.uri,
+          dialogTitle: "Open or Save PDF Report",
+        });
+      } else {
+        // Web Browser ke liye normal download
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+      }
     } catch (err) {
       console.error("Report download error:", err);
       alert(`Could not generate AI report: ${err.message}`);
@@ -204,7 +268,6 @@ export default function App() {
       });
     }
 
-    // Re-show warning after 15s if temporarily dismissed while still < 50%
     const recheck = setInterval(() => {
       if (batteryLevel < 50 && !isCharging) {
         setBatteryDismissed(false);
@@ -284,7 +347,6 @@ export default function App() {
       setWsState("connected");
       setErrorReason("");
 
-      // Ping every 15s so Railway proxy doesn't kill idle sockets
       clearInterval(pingTimerRef.current);
       pingTimerRef.current = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -451,7 +513,7 @@ export default function App() {
 
   return (
     <div style={styles.screen}>
-      {/* 1. Hotel Identity (tap to edit) */}
+      {/* 1. Top Header: Hotel Identity (tap to edit) + PDF Report Button */}
       <div
         style={styles.headerCard}
         onClick={() => {
@@ -460,15 +522,29 @@ export default function App() {
           setShowSetup(true);
         }}
       >
-        <div style={styles.hotelName}>
-          {hotelInfo.name || "TAP TO SET HOTEL"}
+        <div style={styles.headerTextGroup}>
+          <div style={styles.hotelName}>
+            {hotelInfo.name || "TAP TO SET HOTEL"}
+          </div>
+          <div style={styles.hotelLocation}>
+            {hotelInfo.location || "City, State"}
+          </div>
         </div>
-        <div style={styles.hotelLocation}>
-          {hotelInfo.location || "City, State"}
-        </div>
+
+        <button
+          onClick={handleDownloadReport}
+          disabled={isGeneratingPdf}
+          style={{
+            ...styles.reportBtn,
+            backgroundColor: isGeneratingPdf ? "#94a3b8" : "#2563eb",
+            cursor: isGeneratingPdf ? "not-allowed" : "pointer",
+          }}
+        >
+          {isGeneratingPdf ? "Generating..." : "PDF Report"}
+        </button>
       </div>
 
-      {/* 2. Suggested Prompt (timer removed) */}
+      {/* 2. Suggested Prompt (compact size) */}
       <div style={styles.promptCard}>
         <div style={styles.promptAction}>Ask the guest:</div>
         <div style={styles.promptText}>
@@ -483,15 +559,15 @@ export default function App() {
 
           <div style={styles.headerActions}>
             <button
-              onClick={handleDownloadReport}
-              disabled={isGeneratingPdf}
+              onClick={handleClearTranscript}
               style={{
-                ...styles.reportBtn,
-                backgroundColor: isGeneratingPdf ? "#94a3b8" : "#2563eb",
-                cursor: isGeneratingPdf ? "not-allowed" : "pointer",
+                ...styles.clearBtn,
+                cursor: transcript.length === 0 ? "not-allowed" : "pointer",
+                opacity: transcript.length === 0 ? 0.5 : 1,
               }}
+              disabled={transcript.length === 0}
             >
-              {isGeneratingPdf ? "Generating..." : "PDF Report"}
+              Clear
             </button>
 
             <div
@@ -655,9 +731,9 @@ const styles = {
     height: "100vh",
     width: "100%",
     backgroundColor: "#ffffff",
-    padding: "16px",
+    padding: "14px",
     boxSizing: "border-box",
-    gap: "12px",
+    gap: "10px",
     fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, sans-serif",
     overflow: "hidden",
     position: "relative",
@@ -665,50 +741,62 @@ const styles = {
   headerCard: {
     backgroundColor: "#f4f6f9",
     borderRadius: "12px",
-    padding: "14px 16px",
-    textAlign: "center",
+    padding: "12px 14px",
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
     flexShrink: 0,
     cursor: "pointer",
+    gap: "10px",
+  },
+  headerTextGroup: {
+    textAlign: "left",
+    minWidth: 0,
+    flex: 1,
   },
   hotelName: {
-    fontSize: "18px",
+    fontSize: "17px",
     fontWeight: 800,
     color: "#111827",
-    letterSpacing: "0.5px",
+    letterSpacing: "0.4px",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
   },
   hotelLocation: {
-    fontSize: "13px",
+    fontSize: "12px",
     color: "#6b7280",
     marginTop: "2px",
   },
   promptCard: {
     backgroundColor: "#eff6ff",
-    borderRadius: "12px",
-    padding: "14px 16px",
+    borderRadius: "10px",
+    padding: "8px 12px",
     flexShrink: 0,
-    minHeight: "96px",
+    minHeight: "52px",
     display: "flex",
     flexDirection: "column",
     justifyContent: "center",
   },
   promptAction: {
-    fontSize: "14px",
+    fontSize: "11px",
     fontWeight: 700,
-    color: "#111827",
-    marginTop: "6px",
+    color: "#1e40af",
+    textTransform: "uppercase",
+    letterSpacing: "0.3px",
   },
   promptText: {
-    fontSize: "16px",
+    fontSize: "13px",
     color: "#1f2937",
-    marginTop: "4px",
-    lineHeight: 1.35,
+    marginTop: "2px",
+    lineHeight: 1.3,
   },
   transcriptCard: {
     flex: 1,
     minHeight: 0,
     border: "1.5px solid #111827",
     borderRadius: "14px",
-    padding: "14px",
+    padding: "12px",
     display: "flex",
     flexDirection: "column",
     backgroundColor: "#ffffff",
@@ -717,7 +805,7 @@ const styles = {
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
-    marginBottom: "10px",
+    marginBottom: "8px",
     flexShrink: 0,
     gap: "8px",
   },
@@ -729,11 +817,21 @@ const styles = {
   reportBtn: {
     color: "#ffffff",
     border: "none",
-    borderRadius: "6px",
-    padding: "5px 10px",
-    fontSize: "11px",
+    borderRadius: "8px",
+    padding: "8px 12px",
+    fontSize: "12px",
     fontWeight: 700,
     letterSpacing: "0.3px",
+    flexShrink: 0,
+  },
+  clearBtn: {
+    color: "#ffffff",
+    backgroundColor: "#ef4444",
+    border: "none",
+    borderRadius: "6px",
+    padding: "4px 8px",
+    fontSize: "11px",
+    fontWeight: 700,
   },
   transcriptTitle: {
     fontSize: "13px",
@@ -780,7 +878,7 @@ const styles = {
     alignItems: "center",
     backgroundColor: "#f4f6f9",
     borderRadius: "12px",
-    padding: "12px 16px",
+    padding: "10px 14px",
     flexShrink: 0,
   },
   statusItem: {
