@@ -42,12 +42,11 @@ export default function App() {
   const [wsState, setWsState] = useState("connecting"); // 'connected' | 'reconnecting' | 'disconnected'
   const [networkState, setNetworkState] = useState({
     online: navigator.onLine,
-    label: navigator.onLine ? "Wi-Fi connected" : "NO NETWORK",
+    label: navigator.onLine ? "Wi-Fi" : "No Network",
   });
 
-  // Prompt Rotation
+  // Prompt Rotation (no timer UI)
   const [promptIndex, setPromptIndex] = useState(0);
-  const [countdown, setCountdown] = useState(PROMPT_INTERVAL_SEC);
 
   // Battery Overlay (< 50%)
   const [batteryLevel, setBatteryLevel] = useState(100);
@@ -83,44 +82,55 @@ export default function App() {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [transcript, partialText]);
 
-  // 1. Prompt Rotation (independent of transcript updates)
+  // 1. Prompt Rotation (silent background rotation, no countdown UI)
   useEffect(() => {
     if (PROMPTS.length === 0) return;
     const timer = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          setPromptIndex((idx) => (idx + 1) % PROMPTS.length);
-          return PROMPT_INTERVAL_SEC;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+      setPromptIndex((idx) => (idx + 1) % PROMPTS.length);
+    }, PROMPT_INTERVAL_SEC * 1000);
     return () => clearInterval(timer);
   }, []);
 
-  // 2. Network Monitoring
+  // 2. Network Monitoring (Wi-Fi vs Mobile Network)
   useEffect(() => {
     const updateNetwork = () => {
       const online = navigator.onLine;
+      if (!online) {
+        setNetworkState({ online: false, label: "No Network" });
+        return;
+      }
+
       const conn =
         navigator.connection ||
         navigator.mozConnection ||
         navigator.webkitConnection;
-      let label = "NO NETWORK";
-      if (online) {
-        if (conn?.type === "wifi") label = "Wi-Fi connected";
-        else if (conn?.type === "cellular") label = "Cellular connected";
-        else label = "Connected";
+
+      let label = "Wi-Fi";
+      if (conn?.type === "wifi") {
+        label = "Wi-Fi";
+      } else if (conn?.type === "cellular") {
+        label = "Mobile Network";
+      } else if (conn?.type === "ethernet") {
+        label = "Ethernet";
       }
-      setNetworkState({ online, label });
+
+      setNetworkState({ online: true, label });
     };
 
     updateNetwork();
     window.addEventListener("online", updateNetwork);
     window.addEventListener("offline", updateNetwork);
+
+    const conn =
+      navigator.connection ||
+      navigator.mozConnection ||
+      navigator.webkitConnection;
+    conn?.addEventListener?.("change", updateNetwork);
+
     return () => {
       window.removeEventListener("online", updateNetwork);
       window.removeEventListener("offline", updateNetwork);
+      conn?.removeEventListener?.("change", updateNetwork);
     };
   }, []);
 
@@ -394,8 +404,6 @@ export default function App() {
     return { color: "#16a34a", title: "DEVICE ACTIVE", sub: "Ready" };
   })();
 
-  const formattedCountdown = `00:${String(countdown).padStart(2, "0")}`;
-
   return (
     <div style={styles.screen}>
       {/* 1. Hotel Identity (tap to edit) */}
@@ -415,14 +423,13 @@ export default function App() {
         </div>
       </div>
 
-      {/* 2. Suggested Prompt */}
+      {/* 2. Suggested Prompt (timer removed) */}
       <div style={styles.promptCard}>
         <div style={styles.promptLabel}>SUGGESTED PROMPT</div>
         <div style={styles.promptAction}>Ask the guest:</div>
         <div style={styles.promptText}>
           {PROMPTS.length > 0 ? `"${PROMPTS[promptIndex]}"` : "No prompt available"}
         </div>
-        <div style={styles.countdown}>Next prompt in {formattedCountdown}</div>
       </div>
 
       {/* 3. Live Transcript */}
@@ -620,10 +627,10 @@ const styles = {
     borderRadius: "12px",
     padding: "14px 16px",
     flexShrink: 0,
-    minHeight: "110px",
+    minHeight: "96px",
     display: "flex",
     flexDirection: "column",
-    justifyContent: "space-between",
+    justifyContent: "center",
   },
   promptLabel: {
     fontSize: "11px",
@@ -642,12 +649,6 @@ const styles = {
     color: "#1f2937",
     marginTop: "4px",
     lineHeight: 1.35,
-  },
-  countdown: {
-    fontSize: "11px",
-    color: "#6b7280",
-    textAlign: "right",
-    marginTop: "8px",
   },
   transcriptCard: {
     flex: 1,
