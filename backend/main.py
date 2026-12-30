@@ -262,7 +262,7 @@ class ConversationManager:
 
 
 # ---------------------------------------------------------------------------
-# Health Check & Audio Playback Route
+# Health Check & Audio Download Route
 # ---------------------------------------------------------------------------
 @app.get("/")
 async def root():
@@ -413,6 +413,109 @@ def _transcribe_buffer(audio: np.ndarray) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Score Normalization & Deterministic Math Helpers (0.0 - 5.0 scale)
+# ---------------------------------------------------------------------------
+CHECKIN_STANDARD_KEYS = [
+    "welcome",
+    "id_check",
+    "credit",
+    "loyalty",
+    "name_use",
+    "amenities",
+    "closing",
+]
+CHECKIN_HIGH_KEYS = ["sales_lead", "upsell", "review"]
+CHECKOUT_KEYS = ["greeting", "problem_resolution", "review_request", "closing"]
+
+
+def to_scale_5(value) -> float:
+    """Safely normalize any score to 0.0 - 5.0 even if the LLM returns 0-100."""
+    try:
+        val = float(value or 0.0)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val > 5.0:
+        val = val / 20.0
+    return round(min(max(val, 0.0), 5.0), 2)
+
+
+def normalize_checkin_row(row: dict) -> dict:
+    for k in CHECKIN_STANDARD_KEYS + CHECKIN_HIGH_KEYS:
+        row[k] = to_scale_5(row.get(k, 0.0))
+    weighted_sum = sum(row[k] * 1.0 for k in CHECKIN_STANDARD_KEYS) + sum(
+        row[k] * 2.0 for k in CHECKIN_HIGH_KEYS
+    )
+    max_weighted = (len(CHECKIN_STANDARD_KEYS) * 5.0) + (len(CHECKIN_HIGH_KEYS) * 10.0)  # 65.0
+    row["score_pct"] = round((weighted_sum / max_weighted) * 100.0, 1) if max_weighted else 0.0
+    return row
+
+
+def normalize_checkout_row(row: dict) -> dict:
+    for k in CHECKOUT_KEYS:
+        row[k] = to_scale_5(row.get(k, 0.0))
+    total = round(sum(row[k] for k in CHECKOUT_KEYS), 1)
+    max_score = 5.0 * len(CHECKOUT_KEYS)  # 20.0
+    row["total_score"] = total
+    row["score_pct"] = round((total / max_score) * 100.0, 1) if max_score else 0.0
+    return row
+
+
+def normalize_report_data(report_data: dict) -> dict:
+    """Enforces consistent 0-5 scales and exact arithmetic before PDF rendering."""
+    # Check-in rows
+    checkin_rows = [normalize_checkin_row(r) for r in (report_data.get("checkin_scores") or [])]
+    report_data["checkin_scores"] = checkin_rows
+    if report_data.get("checkin_overall"):
+        report_data["checkin_overall"] = normalize_checkin_row(report_data["checkin_overall"])
+
+    # Check-out rows
+    checkout_rows = [normalize_checkout_row(r) for r in (report_data.get("checkout_scores") or [])]
+    report_data["checkout_scores"] = checkout_rows
+    if report_data.get("checkout_overall"):
+        report_data["checkout_overall"] = normalize_checkout_row(report_data["checkout_overall"])
+
+    # Soft skills
+    soft_skill_scores = []
+    for shift_block in report_data.get("soft_skills") or []:
+        metric_scores = []
+        for metric in shift_block.get("metrics") or []:
+            metric["score"] = to_scale_5(metric.get("score", 0.0))
+            metric_scores.append(metric["score"])
+        if metric_scores:
+            shift_block["overall_score"] = round(sum(metric_scores) / len(metric_scores), 2)
+        else:
+            shift_block["overall_score"] = to_scale_5(shift_block.get("overall_score", 0.0))
+        soft_skill_scores.append(shift_block["overall_score"])
+
+    # KPIs synchronized with normalized rows
+    kpis = report_data.get("kpis") or {}
+    if report_data.get("checkin_overall"):
+        kpis["checkin_score"] = report_data["checkin_overall"]["score_pct"]
+    if report_data.get("checkout_overall"):
+        kpis["checkout_score"] = report_data["checkout_overall"]["score_pct"]
+    if soft_skill_scores:
+        kpis["soft_skills_avg"] = round(sum(soft_skill_scores) / len(soft_skill_scores), 2)
+    else:
+        kpis["soft_skills_avg"] = to_scale_5(kpis.get("soft_skills_avg", 0.0))
+    kpis["ops_issues_count"] = len(report_data.get("ops_issues") or [])
+    report_data["kpis"] = kpis
+
+    # Normalize trend series for soft skills to 0-5 scale
+    ts_soft = report_data.get("trends_soft_skills") or {}
+    if isinstance(ts_soft.get("values"), list):
+        ts_soft["values"] = [to_scale_5(v) for v in ts_soft["values"]]
+        if ts_soft["values"]:
+            ts_soft["values"][-1] = kpis["soft_skills_avg"]
+    report_data["trends_soft_skills"] = ts_soft
+
+    # Ensure checkin_logs list exists
+    if report_data.get("checkin_logs") is None:
+        report_data["checkin_logs"] = []
+
+    return report_data
+
+
+# ---------------------------------------------------------------------------
 # Report Generation Schemas & Endpoints
 # ---------------------------------------------------------------------------
 class KPIItem(BaseModel):
@@ -539,13 +642,16 @@ async def generate_report_from_transcript(req: TranscriptReportRequest):
 
     prompt = f"""
 You are a Hotel Front Desk Operations & Coaching Analyst.
-Analyze the following live front desk transcript for "{req.hotel_name}" and produce a realistic Daily Operations & Coaching Report.
+Analyze the following live front desk transcript for "{req.hotel_name}" and produce a strictly grounded Daily Operations & Coaching Report.
 
-Rules:
-- Base ALL strengths, coaching actions, operational issues, and soft skills strictly on the transcript below.
-- If a metric (like upsell or review request) wasn't mentioned, score it realistically low (0).
+CRITICAL GROUNDING & SCORING RULES:
+- ONLY include operational issues, strengths, coaching actions, and guest events that are EXPLICITLY mentioned in the transcript below.
+- Do NOT invent, assume, or pad counts (if there is 1 operational issue, return 1 issue; if none, return []).
+- ALL individual criterion scores (check-in, check-out, soft skills, and trends_soft_skills values) MUST be strictly on a 0.0 to 5.0 float scale (NEVER 0-100).
+- If a metric (like upsell or review request) wasn't mentioned, score it 0.0.
+- Populate `checkin_logs` with one entry per check-in conversation found in the transcript (matching `kpis.checkin_count`).
 - Use "{today_str}" for report_date and "{req.hotel_name}" for hotel_name.
-- Provide 7-day trend arrays with 7 labels (Fri-Thu) and realistic values ending with today's calculated score.
+- Provide 7-day trend arrays with 7 labels (Fri-Thu) ending with today's calculated score.
 - Output strictly valid JSON matching the requested schema.
 
 Transcript:
@@ -560,10 +666,12 @@ Transcript:
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ReportPayload,
-                temperature=0.2,
+                temperature=0.1,
             ),
         )
-        report_data = json.loads(response.text)
+        raw_report = json.loads(response.text)
+        report_data = normalize_report_data(raw_report)
+
         pdf_bytes = await generate_report_pdf(report_data)
         logger.info("AI PDF generated successfully (%d bytes) for %s", len(pdf_bytes), req.hotel_name)
 
@@ -584,14 +692,16 @@ Transcript:
 
 @app.post("/api/report/preview", response_class=HTMLResponse)
 async def preview_report(payload: ReportPayload):
-    html = render_report_html(payload.model_dump())
+    data = normalize_report_data(payload.model_dump())
+    html = render_report_html(data)
     return HTMLResponse(content=html)
 
 
 @app.post("/api/report/pdf")
 async def download_report_pdf(payload: ReportPayload):
     try:
-        pdf_bytes = await generate_report_pdf(payload.model_dump())
+        data = normalize_report_data(payload.model_dump())
+        pdf_bytes = await generate_report_pdf(data)
         safe_hotel = re.sub(r"[^a-z0-9_]+", "_", payload.hotel_name.lower()).strip("_")
         filename = f"{safe_hotel}_daily_report.pdf"
         return Response(

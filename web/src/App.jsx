@@ -64,6 +64,9 @@ export default function App() {
   const [errorReason, setErrorReason] = useState("");
   const [wsState, setWsState] = useState("connecting");
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [downloadPopup, setDownloadPopup] = useState(null);
+  const [downloadingRecId, setDownloadingRecId] = useState(null);
+
   const [networkState, setNetworkState] = useState({
     online: navigator.onLine,
     label: navigator.onLine ? "Checking..." : "No Network",
@@ -130,6 +133,33 @@ export default function App() {
       reader.readAsDataURL(blob);
     });
 
+  const saveOrShareBlob = async (blob, fileName, title, text) => {
+    if (Capacitor.isNativePlatform()) {
+      const base64Data = await blobToBase64(blob);
+      const savedFile = await Filesystem.writeFile({
+        path: fileName,
+        data: base64Data,
+        directory: Directory.Cache,
+      });
+
+      await Share.share({
+        title,
+        text,
+        url: savedFile.uri,
+        dialogTitle: `Open or Save ${fileName}`,
+      });
+    } else {
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    }
+  };
+
   const handleDownloadReport = async (e) => {
     if (e) e.stopPropagation();
     if (totalMessagesCount === 0) {
@@ -178,37 +208,65 @@ export default function App() {
         throw new Error(errData.error || `Server returned ${response.status}`);
       }
 
-      const blob = await response.blob();
+      const pdfBlob = await response.blob();
 
-      if (Capacitor.isNativePlatform()) {
-        const base64Data = await blobToBase64(blob);
-        const savedFile = await Filesystem.writeFile({
-          path: fileName,
-          data: base64Data,
-          directory: Directory.Cache,
-        });
+      const recordings = conversations
+        .filter((c) => c.audioUrl)
+        .map((c, idx) => ({
+          id: c.id || `rec_${idx}`,
+          label: `Recording ${idx + 1}${
+            c.endTime ? ` (Ended ${formatLocalTime(c.endTime)})` : ""
+          }`,
+          fileName: `${c.id || `recording_${idx + 1}`}.wav`,
+          url: `${API_BASE_URL}${c.audioUrl}`,
+        }));
 
-        await Share.share({
-          title: `${reportHotelName} Daily Report`,
-          text: "Daily Operations & Coaching Report (PDF)",
-          url: savedFile.uri,
-          dialogTitle: "Open or Save PDF Report",
-        });
-      } else {
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.URL.revokeObjectURL(url);
-      }
+      setDownloadPopup({
+        hotelName: reportHotelName,
+        pdfBlob,
+        pdfFileName: fileName,
+        recordings,
+      });
     } catch (err) {
       console.error("Report download error:", err);
       alert(`Could not generate AI report: ${err.message}`);
     } finally {
       setIsGeneratingPdf(false);
+    }
+  };
+
+  const handleSavePdfFromPopup = async () => {
+    if (!downloadPopup?.pdfBlob) return;
+    try {
+      await saveOrShareBlob(
+        downloadPopup.pdfBlob,
+        downloadPopup.pdfFileName,
+        `${downloadPopup.hotelName} Daily Report`,
+        "Daily Operations & Coaching Report (PDF)"
+      );
+    } catch (err) {
+      alert(`Could not download PDF: ${err.message}`);
+    }
+  };
+
+  const handleSaveRecordingFromPopup = async (rec) => {
+    setDownloadingRecId(rec.id);
+    try {
+      const res = await fetch(rec.url);
+      if (!res.ok) {
+        throw new Error("Recording not found or expired (48h retention).");
+      }
+      const audioBlob = await res.blob();
+      await saveOrShareBlob(
+        audioBlob,
+        rec.fileName,
+        rec.label,
+        "Call Audio Recording (.wav)"
+      );
+    } catch (err) {
+      alert(`Could not download recording: ${err.message}`);
+    } finally {
+      setDownloadingRecId(null);
     }
   };
 
@@ -638,7 +696,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* 3. Live Transcript (Grouped by Conversation, Timestamps Only) */}
+      {/* 3. Live Transcript (Inline audio player removed) */}
       <div style={styles.transcriptCard}>
         <div style={styles.transcriptHeader}>
           <span style={styles.transcriptTitle}>LIVE TRANSCRIPT</span>
@@ -723,14 +781,6 @@ export default function App() {
               {conv.endTime && (
                 <div style={styles.convDividerEnd}>
                   <div>Ended {formatLocalTime(conv.endTime)}</div>
-                  {conv.audioUrl && (
-                    <audio
-                      controls
-                      preload="metadata"
-                      src={`${API_BASE_URL}${conv.audioUrl}`}
-                      style={styles.audioPlayer}
-                    />
-                  )}
                 </div>
               )}
             </div>
@@ -767,7 +817,69 @@ export default function App() {
         </div>
       </div>
 
-      {/* 5. First-Time / Edit Hotel Setup Modal */}
+      {/* 5. Download Report & Recordings Popup */}
+      {downloadPopup && (
+        <div
+          style={{
+            ...styles.batteryOverlay,
+            backgroundColor: "rgba(17, 24, 39, 0.72)",
+          }}
+        >
+          <div style={styles.batteryModal}>
+            <div style={styles.batteryTitle}>Report Ready</div>
+            <div style={styles.batteryBody}>
+              Aapka PDF report ready hai. Neeche se report aur call recording
+              download kar sakte hain.
+            </div>
+
+            <button
+              onClick={handleSavePdfFromPopup}
+              style={{
+                ...styles.batteryBtn,
+                backgroundColor: "#2563eb",
+                marginBottom: "10px",
+              }}
+            >
+              Download PDF Report
+            </button>
+
+            {downloadPopup.recordings.length > 0 ? (
+              <div style={styles.recordingsList}>
+                {downloadPopup.recordings.map((rec) => (
+                  <button
+                    key={rec.id}
+                    disabled={downloadingRecId === rec.id}
+                    onClick={() => handleSaveRecordingFromPopup(rec)}
+                    style={styles.recordingBtn}
+                  >
+                    {downloadingRecId === rec.id
+                      ? "Downloading..."
+                      : `Download ${rec.label}`}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div style={styles.noRecText}>
+                Is report ke liye koi recording available nahi hai.
+              </div>
+            )}
+
+            <button
+              onClick={() => setDownloadPopup(null)}
+              style={{
+                ...styles.batteryBtn,
+                backgroundColor: "#e5e7eb",
+                color: "#111827",
+                marginTop: "12px",
+              }}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 6. First-Time / Edit Hotel Setup Modal */}
       {showSetup && (
         <div
           style={{
@@ -817,7 +929,7 @@ export default function App() {
         </div>
       )}
 
-      {/* 6. Battery Warning Overlay (< 50%) */}
+      {/* 7. Battery Warning Overlay (< 50%) */}
       {showBatteryOverlay && (
         <div style={styles.batteryOverlay}>
           <div style={styles.batteryModal}>
@@ -997,15 +1109,6 @@ const styles = {
     color: "#6b7280",
     textAlign: "center",
     marginTop: "2px",
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "center",
-    gap: "4px",
-  },
-  audioPlayer: {
-    width: "100%",
-    maxWidth: "300px",
-    height: "32px",
   },
   messageRow: {
     display: "flex",
@@ -1066,6 +1169,29 @@ const styles = {
   statusSub: {
     fontSize: "11px",
     color: "#6b7280",
+  },
+  recordingsList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+    maxHeight: "180px",
+    overflowY: "auto",
+  },
+  recordingBtn: {
+    width: "100%",
+    padding: "10px 12px",
+    borderRadius: "8px",
+    border: "1px solid #d1d5db",
+    backgroundColor: "#f9fafb",
+    color: "#111827",
+    fontSize: "13px",
+    fontWeight: 600,
+    cursor: "pointer",
+  },
+  noRecText: {
+    fontSize: "12px",
+    color: "#6b7280",
+    marginTop: "4px",
   },
   input: {
     width: "100%",
